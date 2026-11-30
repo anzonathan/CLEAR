@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import SweepTabs from '@/components/SweepTabs';
+import SweepShare from '@/components/SweepShare';
 import { toast } from 'sonner';
 import {
   activateSweepModel,
@@ -666,6 +667,7 @@ export default function SweepPage() {
           <a className="btn btn-ghost" href={sweepExportUrl('models')}>
             Models CSV
           </a>
+          <SweepShare />
         </div>
       </div>
 

@@ -1878,3 +1878,27 @@ export async function uploadSweepSet(form: FormData, onProgress: (pct: number) =
     xhr.send(form);
   });
 }
+
+// Public report links for the sweep (no login; e.g. for an LLM to write a report)
+export interface SweepShareLink {
+  id: string;
+  label: string;
+  include_names: boolean;
+  path: string;
+  created_by: string | null;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  active: boolean;
+  use_count: number;
+  last_used_at: string | null;
+}
+export function getSweepShareLinks() {
+  return request<SweepShareLink[]>('/api/dev/sweep/share/');
+}
+export function createSweepShareLink(body: { expires_days: number; label: string; include_names: boolean }) {
+  return request<SweepShareLink>('/api/dev/sweep/share/', { method: 'POST', body: JSON.stringify(body) });
+}
+export function revokeSweepShareLink(id: string) {
+  return request<SweepShareLink>(`/api/dev/sweep/share/${id}/`, { method: 'DELETE' });
+}

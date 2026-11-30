@@ -191,3 +191,39 @@ class TrainingJob(models.Model):
 
     def __str__(self):
         return f'Training {self.experiment} ({self.status})'
+
+
+def generate_share_token():
+    """Unguessable token for a public report link (256 bits)."""
+    return secrets.token_urlsafe(32)
+
+
+class SweepShareLink(models.Model):
+    """A no-login link to the whole sweep as one report, e.g. for an LLM to write it up.
+
+    Anyone with the URL can read it until it expires or is revoked. Player names are left
+    out unless ``include_names`` is set.
+    """
+
+    id = models.CharField(max_length=32, primary_key=True, default=generate_id)
+    token = models.CharField(max_length=64, unique=True, default=generate_share_token)
+    label = models.CharField(max_length=120, blank=True)
+    include_names = models.BooleanField(default=False)
+    created_by = models.ForeignKey('users.User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    use_count = models.PositiveIntegerField(default=0)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'sweep_share_links'
+        ordering = ['-created_at']
+
+    def is_active(self, now=None):
+        from django.utils import timezone
+
+        return self.revoked_at is None and self.expires_at > (now or timezone.now())
+
+    def __str__(self):
+        return self.label or f'Sweep report link {self.id}'

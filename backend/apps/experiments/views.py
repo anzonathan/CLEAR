@@ -1,16 +1,21 @@
 """Developer API for the training-volume sweep (``/api/dev/sweep/...``)."""
 
+import json
+from datetime import timedelta
+
+from django.db.models import F
 from django.http import Http404, HttpResponse
+from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.users.permissions import IsAdminOrDeveloper
 
-from . import exports, metrics, public_sets, services, training
-from .models import DataBatch, DetectorModel, Experiment, SweepNote, TrainingJob
+from . import exports, metrics, public_sets, report, services, training
+from .models import DataBatch, DetectorModel, Experiment, SweepNote, SweepShareLink, TrainingJob
 from .services import SweepError
 
 DEV = [IsAuthenticated, IsAdminOrDeveloper]
@@ -358,4 +363,83 @@ class ExportView(APIView):
         build, filename, ctype = self.KINDS[kind]
         resp = HttpResponse(build(), content_type=f'{ctype}; charset=utf-8')
         resp['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return resp
+
+
+# ------------------------------------------------------------------ public report links
+def _share_data(link):
+    return {
+        'id': link.id, 'label': link.label, 'include_names': link.include_names,
+        'path': f'/api/share/sweep/{link.token}/',
+        'created_by': link.created_by.name if link.created_by else None,
+        'created_at': link.created_at, 'expires_at': link.expires_at, 'revoked_at': link.revoked_at,
+        'active': link.is_active(), 'use_count': link.use_count, 'last_used_at': link.last_used_at,
+    }
+
+
+class ShareLinkViewSet(viewsets.ViewSet):
+    """No-login links to the whole sweep as one report (Markdown, JSON, CSV)."""
+
+    permission_classes = DEV
+
+    def list(self, request):
+        return Response([_share_data(x) for x in SweepShareLink.objects.select_related('created_by')])
+
+    def create(self, request):
+        """``{expires_days?: 1-90, label?, include_names?: bool}``"""
+        body = _body(request)
+        try:
+            days = int(body.get('expires_days', 14))
+        except (TypeError, ValueError):
+            return Response({'error': 'expires_days must be a whole number.'}, status=400)
+        if not 1 <= days <= 90:
+            return Response({'error': 'Links can last 1 to 90 days.'}, status=400)
+        link = SweepShareLink.objects.create(
+            label=str(body.get('label') or '').strip()[:120], include_names=bool(body.get('include_names')),
+            created_by=request.user, expires_at=timezone.now() + timedelta(days=days),
+        )
+        return Response(_share_data(link), status=status.HTTP_201_CREATED)
+
+    def destroy(self, request, pk=None):
+        """Revoke: the link stops working at once."""
+        link = SweepShareLink.objects.filter(pk=pk).first()
+        if link is None:
+            raise Http404
+        if link.revoked_at is None:
+            link.revoked_at = timezone.now()
+            link.save(update_fields=['revoked_at'])
+        return Response(_share_data(link))
+
+
+class PublicReportView(APIView):
+    """The shared report, no login. Unknown, revoked and expired tokens all answer 404.
+
+    ``/api/share/sweep/<token>/`` Markdown (the whole report on one page), plus
+    ``report.json``, ``results.csv`` and ``batches.csv`` beside it.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    FILES = {'': 'text/markdown', 'report.md': 'text/markdown', 'report.json': 'application/json',
+             'results.csv': 'text/csv', 'batches.csv': 'text/csv'}
+
+    def get(self, request, token=None, name=''):
+        link = SweepShareLink.objects.filter(token=token).first()
+        if link is None or not link.is_active() or name not in self.FILES:
+            return HttpResponse('This link is invalid, expired or revoked.', status=404, content_type='text/plain')
+        SweepShareLink.objects.filter(pk=link.pk).update(use_count=F('use_count') + 1, last_used_at=timezone.now())
+        b = report.bundle(include_names=link.include_names)
+        base = request.build_absolute_uri(f'/api/share/sweep/{token}/')
+        if name in ('', 'report.md'):
+            body = report.markdown(b, links={'JSON (everything)': base + 'report.json', 'Results CSV': base + 'results.csv',
+                                             'Batches CSV': base + 'batches.csv'})
+        elif name == 'report.json':
+            body = json.dumps(b, indent=1, default=str)
+        elif name == 'results.csv':
+            body = exports.results_csv()
+        else:
+            body = report.batches_csv(b)
+        resp = HttpResponse(body, content_type=f'{self.FILES[name]}; charset=utf-8')
+        resp['Cache-Control'] = 'private, no-store'
+        resp['X-Robots-Tag'] = 'noindex, nofollow'
         return resp

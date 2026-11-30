@@ -2299,3 +2299,9 @@ body { background: var(--paper); }
 .sw-ann.part { border-color: var(--primary); color: var(--primary); }
 .sw-ann.none { color: var(--muted); }
 .sw-ann:hover { text-decoration: underline; }
+.sh-wrap { position: relative; }
+.dev-container .panel.sh-panel { position: absolute; right: 0; top: calc(100% + 8px); z-index: 20; width: min(520px, calc(100vw - 32px)); box-shadow: var(--shadow-2); gap: 10px; }
+.sh-links { list-style: none; margin: 0; padding: 0; display: grid; }
+.sh-links li { display: flex; gap: 6px; align-items: center; padding: 8px 0; border-top: 1px solid var(--paper); font-size: 13px; }
+.sh-links li > div { display: grid; gap: 2px; min-width: 0; }
+.sh-url { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all; }

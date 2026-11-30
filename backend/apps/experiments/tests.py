@@ -576,3 +576,79 @@ class TrainingRunnerTests(TestCase):
 
     def test_real_worker_cli_rejects_bad_mode(self):
         self.assertEqual(worker.main(['worker', 'nope', 'x']), 2)
+
+
+class ShareReportTests(TestCase):
+    def setUp(self):
+        self.dev = APIClient()
+        self.dev.force_authenticate(_user('d@example.com'))
+        _batch(name='Alice vs Bob · End A · full recording', clip_ref={'game_id': 'abcdef123', 'end': 'end_a', 'segment_id': None})
+        _batch(name='TrackNet game 1', split='test', labelled=['ball'])
+        base = DetectorModel.objects.create(name='yolov8s', weights='yolov8s.pt', metrics={'unseen': {'player_map50': 0.42}})
+        exp = services.create_experiment(None, {'name': 'UCU players', 'filter': {}, 'base_model': base.id})
+        services.set_results(exp.runs.get(fraction=50), 'unseen', {'player_map50': 0.71, 'ball_f1': 0.85})
+        services.set_results(exp.runs.get(fraction=50), 'run', {'train_min': 12.5, 'fps': 31})
+        SweepNote.objects.create(key='results', text='Players plateau after 50%.')
+
+    def _link(self, **body):
+        r = self.dev.post('/api/dev/sweep/share/', body, format='json')
+        self.assertEqual(r.status_code, 201, r.content)
+        return r.json()
+
+    def test_public_markdown_json_csv_without_login(self):
+        link = self._link(label='For report')
+        anon = APIClient()
+        r = anon.get(link['path'])
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r['Content-Type'].startswith('text/markdown'))
+        md = r.content.decode()
+        for text in ('# CLEAR volume sweep', '### UCU players', '0% (pretrained)', '0.420', '0.710',
+                     '0.850 ✓', '**Cost per run**', '12.5', 'Players plateau after 50%.', 'Game abcdef · End A · full recording', 'report.json'):
+            self.assertIn(text, md)
+        self.assertNotIn('Alice', md)  # player names stay out by default
+
+        data = json.loads(anon.get(link['path'] + 'report.json').content)
+        self.assertEqual(data['experiments'][0]['runs'][0]['fraction'], 0)
+        self.assertIn('player_map50', anon.get(link['path'] + 'results.csv').content.decode())
+        self.assertNotIn('Alice', anon.get(link['path'] + 'batches.csv').content.decode())
+        self.assertEqual(anon.get(link['path'] + 'secrets.txt').status_code, 404)
+        from .models import SweepShareLink
+
+        self.assertEqual(SweepShareLink.objects.get().use_count, 4)  # md, json, two CSVs; the 404 is not counted
+
+    def test_names_on_request_and_revoke_and_expiry(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from .models import SweepShareLink
+
+        link = self._link(include_names=True, expires_days=1)
+        self.assertIn('Alice vs Bob', APIClient().get(link['path']).content.decode())
+        self.dev.delete(f'/api/dev/sweep/share/{link["id"]}/')
+        self.assertEqual(APIClient().get(link['path']).status_code, 404)
+        other = self._link()
+        SweepShareLink.objects.filter(pk=other['id']).update(expires_at=timezone.now() - timedelta(minutes=1))
+        self.assertEqual(APIClient().get(other['path']).status_code, 404)
+        self.assertEqual(APIClient().get('/api/share/sweep/' + 'x' * 43 + '/').status_code, 404)
+        self.assertEqual(self.dev.post('/api/dev/sweep/share/', {'expires_days': 365}, format='json').status_code, 400)
+
+    def test_management_command_prints_a_24h_link(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from .models import SweepShareLink
+
+        out = io.StringIO()
+        call_command('sweep_share', hours=24, base_url='https://clear.example/', stdout=out, stderr=io.StringIO())
+        url = out.getvalue().strip()
+        link = SweepShareLink.objects.get()
+        self.assertEqual(url, f'https://clear.example/api/share/sweep/{link.token}/')
+        self.assertAlmostEqual((link.expires_at - timezone.now()).total_seconds(), timedelta(hours=24).total_seconds(), delta=60)
+        self.assertEqual(APIClient().get(f'/api/share/sweep/{link.token}/').status_code, 200)
+
+    def test_players_cannot_make_links(self):
+        c = APIClient()
+        c.force_authenticate(_user('pl@example.com', role='user'))
+        self.assertEqual(c.post('/api/dev/sweep/share/', {}, format='json').status_code, 403)

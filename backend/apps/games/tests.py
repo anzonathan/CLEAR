@@ -914,3 +914,122 @@ class ExportChecklistTests(TestCase):
                 'export_id': eid, 'clips': [{'game_id': self.game.id, 'end': 'end_b', 'segment_id': None}],
             }, format='json')
             self.assertEqual(resp.status_code, 400)
+
+
+class ReplayStatsTests(TestCase):
+    """Replay data and per-person stats with an end change mid-run."""
+
+    def setUp(self):
+        import json
+
+        User = get_user_model()
+        self.a = User.objects.create_user(email='ra@example.com', password='x', name='Alice')
+        self.b = User.objects.create_user(email='rb@example.com', password='x', name='Bob')
+        self.stranger = User.objects.create_user(email='rc@example.com', password='x', name='Carol')
+        self.dev = User.objects.create_user(email='rd@example.com', password='x', name='Dev', role='developer')
+        conn = Connection.objects.create(user_a=self.a, user_b=self.b)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name)
+        run_dir = self.data_dir / 'analysis' / 'G1' / 'camA'
+        run_dir.mkdir(parents=True)
+        rows = ['frame_idx,t_s,ball_state,ball_u,ball_v,ball_x_m,ball_y_m,ball_speed_kmh,ball_conf,'
+                'p1_u,p1_v,p1_x_m,p1_y_m,p1_speed_kmh,p1_conf,p2_u,p2_v,p2_x_m,p2_y_m,p2_speed_kmh,p2_conf']
+        for f in range(40):
+            # P1 (near half) walks 0.1 m per frame at 10 fps = 3.6 km/h; P2 (far half) stands still.
+            rows.append(f'{f},{f / 10},tracked,1,1,5.0,{10 + f * 0.1:.2f},50,0.9,1,1,{1 + f * 0.1:.2f},20,0,0.9,1,1,5,3,0,0.9')
+        (run_dir / 'tracks.csv').write_text('\n'.join(rows) + '\n')
+        (run_dir / 'bounces.json').write_text(json.dumps([
+            {'frame_idx': 5, 'x_m': 5, 'y_m': 4, 'call': 'IN', 'is_in': True, 'signed_margin_cm': 50, 'in_doubt_zone': False, 'speed_kmh': 80, 'court_half': 'far'},
+            {'frame_idx': 25, 'x_m': 5, 'y_m': -1, 'call': 'OUT', 'is_in': False, 'signed_margin_cm': -30, 'in_doubt_zone': False, 'speed_kmh': 90, 'court_half': 'far'},
+            {'frame_idx': 30, 'x_m': 5, 'y_m': 20, 'call': 'IN', 'is_in': True, 'signed_margin_cm': 4, 'in_doubt_zone': True, 'speed_kmh': 100, 'court_half': 'near'},
+        ]))
+        (run_dir / 'strokes.json').write_text(json.dumps([
+            {'player_id': 1, 'frame': 4, 'stroke': 'forehand', 'two_handed': False, 'court_xy_m': [1.4, 20], 'confidence': 0.8},
+            {'player_id': 1, 'frame': 24, 'stroke': 'backhand', 'two_handed': True, 'court_xy_m': [3.4, 20], 'confidence': 0.7},
+        ]))
+        (run_dir / 'summary.json').write_text(json.dumps({
+            'fps': 10.0, 'court_mode': 'singles',
+            'score': {'events': [{'point_number': 1, 'winner_id': 2, 'reason': 'Ball OUT on far court', 'score_after': '0-15', 'frame_idx': 26}]},
+        }))
+        self.game = Game.objects.create(
+            id='G1', connection=conn, created_by=self.a, scheduled_at='2026-01-01T10:00Z', status='completed',
+            camera_a_id='camA', camera_b_id='camB', recording_id='rec1', analysis_status='done',
+            analysis={'cameras': {'end_a': {'camera_id': 'camA', 'fps': 10.0, 'calibrated': True,
+                                            'ball_tracking': {'coverage_pct': 90.0}}}},
+        )
+        self.manager = SimpleNamespace(data_dir=str(self.data_dir), get_camera=lambda cid: None)
+        for target in ('apps.games.services.get_field_manager', 'apps.games.views.get_field_manager'):
+            p = mock.patch(target, return_value=self.manager)
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = APIClient()
+        self.client.force_authenticate(self.a)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_replay_data(self):
+        resp = self.client.get('/api/games/G1/replay/')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        body = resp.json()
+        self.assertEqual([r['key'] for r in body['runs']], ['end_a'])
+        self.assertFalse(body['runs'][0]['assigned'])
+        self.assertIsNone(body['stats'])
+        self.assertEqual({p['name'] for p in body['players']}, {'Alice', 'Bob'})
+
+        data = self.client.get('/api/games/G1/replay/end_a/').json()
+        self.assertEqual(data['fps'], 10.0)
+        self.assertEqual(len(data['tracks']['frame']), 40)
+        self.assertEqual(data['tracks']['p1x'][10], 2.0)
+        self.assertEqual([b['call'] for b in data['bounces']], ['IN', 'OUT', 'IN'])
+        self.assertEqual(data['strokes'][0]['stroke'], 'forehand')
+        self.assertEqual(data['points'][0]['winner_slot'], 2)
+        self.assertEqual(self.client.get('/api/games/G1/replay/end_b/').status_code, 404)
+
+    def test_stats_follow_the_person_across_an_end_change(self):
+        a, b = str(self.a.id), str(self.b.id)
+        spans = [{'from_frame': 0, 'p1': a, 'p2': b}, {'from_frame': 20, 'p1': b, 'p2': a}]
+        resp = self.client.post('/api/games/G1/replay/end_a/players/', {'spans': spans}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        stats = resp.json()['stats']
+        self.assertEqual(stats['end'], 'end_a')
+        alice, bob = stats['players'][a], stats['players'][b]
+        # Alice hit from the near half before the change (frame 5, IN) and from the far half after it (frame 30, IN).
+        self.assertEqual((alice['shots']['in'], alice['shots']['out']), (2, 0))
+        self.assertEqual(alice['shots']['close_calls'], 1)
+        self.assertEqual(alice['shots']['max_speed_kmh'], 100)
+        self.assertEqual((bob['shots']['in'], bob['shots']['out']), (0, 1))
+        self.assertEqual(alice['strokes']['forehand'], 1)
+        self.assertEqual(bob['strokes']['backhand'], 1)
+        self.assertEqual(bob['strokes']['two_handed_backhand'], 1)
+        self.assertEqual(alice['points'], {'won': 1, 'played': 1})
+        # Each walked for 20 of the 40 frames (2 s at 3.6 km/h, about 2 m) and stood for the other 20.
+        self.assertAlmostEqual(alice['movement']['smoothed_distance_m'], 1.9, delta=0.3)
+        self.assertAlmostEqual(bob['movement']['smoothed_distance_m'], 1.9, delta=0.3)
+        self.assertEqual(alice['tracked_s'], 4.0)
+
+        mine = self.client.get('/api/games/my-stats/').json()
+        self.assertEqual(mine['totals']['games'], 1)
+        self.assertEqual(mine['totals']['in'], 2)
+        self.assertEqual(mine['games'][0]['opponent'], 'Bob')
+
+        self.assertEqual(self.client.delete('/api/games/G1/replay/end_a/players/').status_code, 200)
+        self.game.refresh_from_db()
+        self.assertIsNone(self.game.player_stats)
+
+    def test_assignment_validation(self):
+        a = str(self.a.id)
+        bad = [{'from_frame': 0, 'p1': a, 'p2': a}]
+        self.assertEqual(self.client.post('/api/games/G1/replay/end_a/players/', {'spans': bad}, format='json').status_code, 400)
+        other = [{'from_frame': 0, 'p1': a, 'p2': str(self.stranger.id)}]
+        self.assertEqual(self.client.post('/api/games/G1/replay/end_a/players/', {'spans': other}, format='json').status_code, 400)
+
+    def test_access(self):
+        c = APIClient()
+        c.force_authenticate(self.stranger)
+        self.assertEqual(c.get('/api/games/G1/replay/').status_code, 404)
+        c.force_authenticate(self.dev)
+        self.assertEqual(c.get('/api/dev/games/G1/replay/end_a/').status_code, 200)
+        b = str(self.b.id)
+        resp = c.post('/api/dev/games/G1/replay/end_a/players/', {'spans': [{'from_frame': 0, 'p1': b, 'p2': str(self.a.id)}]}, format='json')
+        self.assertEqual(resp.status_code, 200)

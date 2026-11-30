@@ -30,7 +30,7 @@ class GameSerializer(serializers.ModelSerializer):
             'id', 'title', 'connection', 'scheduled_at', 'court_mode', 'status',
             'proposed_by', 'awaiting_me',
             'partner', 'ends', 'my_end', 'my_camera', 'dev_mode', 'next_game_id', 'recording_state',
-            'started_at', 'ended_at', 'analysis_status', 'analysis', 'created_at',
+            'started_at', 'ended_at', 'analysis_status', 'analysis', 'player_stats', 'created_at',
         ]
 
     def get_recording_state(self, obj):
@@ -81,7 +81,7 @@ class DevGameSerializer(serializers.ModelSerializer):
             'id', 'title', 'scheduled_at', 'court_mode', 'status', 'players', 'ends',
             'match_id', 'recording_id', 'recorded', 'videos', 'segments', 'start_blockers',
             'dev_mode', 'next_game_id', 'recording_state', 'started_at', 'ended_at',
-            'analysis_status', 'analysis', 'created_at',
+            'analysis_status', 'analysis', 'player_stats', 'created_at',
         ]
 
     def get_players(self, obj):

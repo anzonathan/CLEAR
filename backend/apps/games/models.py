@@ -75,6 +75,13 @@ class Game(models.Model):
         'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
     )
 
+    # Who is who after analysis (apps.games.replay). The tracker labels players by court
+    # half (P1 = near half), so a person's slot changes when players switch ends:
+    # {runs: {run_key: {spans: [{from_frame, p1, p2}], updated_by, updated_at}}, stats_run}
+    player_map = models.JSONField(default=dict, blank=True)
+    # Per-person stats computed from player_map and the analysis files; null until assigned.
+    player_stats = models.JSONField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/lib/auth-context';
+import MyStatsPanel from '@/components/MyStatsPanel';
 
 export default function ProfilePage() {
   const { user, logout } = useAuth();
@@ -93,6 +94,13 @@ export default function ProfilePage() {
           Sign Out
         </button>
       </div>
+
+      <section className="panel profile-stats" aria-labelledby="mystats-h">
+        <div className="section-heading">
+          <h3 id="mystats-h">Your stats</h3>
+        </div>
+        <MyStatsPanel />
+      </section>
     </div>
   );
 }

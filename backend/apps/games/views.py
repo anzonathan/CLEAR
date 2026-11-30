@@ -14,7 +14,7 @@ from apps.users.permissions import IsAdminOrDeveloper
 
 from apps.field.views import get_field_manager
 
-from . import annotations, checklist, dataset_analysis, datasets, media, services
+from . import annotations, checklist, dataset_analysis, datasets, media, replay, services
 from rest_framework.views import APIView
 
 from .models import AnnotationJob, DatasetAnalysis, DatasetExport, Game, StreamSettings
@@ -36,8 +36,85 @@ def _error(exc):
     return Response({'error': str(exc)}, status=exc.status)
 
 
-class GameViewSet(viewsets.ModelViewSet):
+class ReplayMixin:
+    """Recording video, post-analysis replay and per-person stats, for players and developers."""
+
+    def _recording(self, game, end, kind):
+        cam_id = services.camera_for_end(game, end)
+        src = media.recording_path(get_field_manager(), game.recording_id, cam_id, kind)
+        if src is None:
+            raise Http404
+        return src
+
+    @action(detail=True, methods=['post'], url_path=r'video/(?P<end>end_a|end_b)/prepare')
+    def video_prepare(self, request, pk=None, end=None):
+        """Start (or check) conversion of a recording to browser-playable H.264; poll until ready."""
+        game = self.get_object()
+        kind = request.data.get('kind', 'raw') if isinstance(request.data, dict) else 'raw'
+        if kind not in media.KINDS:
+            return Response({'error': 'kind must be raw or annotated.'}, status=400)
+        src = self._recording(game, end, kind)
+        state = media.prepare(src)
+        return Response({**state, 'kind': kind, 'end': end, **media.video_info(src)})
+
+    @action(detail=True, methods=['get'], url_path=r'video/(?P<end>end_a|end_b)')
+    def video(self, request, pk=None, end=None):
+        """Stream the converted recording with HTTP Range support (for seeking)."""
+        game = self.get_object()
+        kind = request.query_params.get('kind', 'raw')
+        if kind not in media.KINDS:
+            raise Http404
+        web = media.web_path(self._recording(game, end, kind))
+        if not web.exists():
+            return Response({'error': 'Video is not converted yet; call prepare first.'}, status=409)
+        return media.ranged_file_response(request, web)
+
+    @action(detail=True, methods=['get'], url_path='replay')
+    def replay_runs(self, request, pk=None):
+        """Analysed runs (whole ends and segments), the who-is-who map and per-person stats."""
+        game = self.get_object()
+        try:
+            runs = [replay.public_run(r, game) for r in replay.runs_for(game)]
+        except services.GameError as exc:
+            return _error(exc)
+        players = [{'id': str(u.id), 'name': u.name} for u in (game.connection.user_a, game.connection.user_b) if u]
+        return Response({
+            'runs': runs, 'players': players, 'player_map': game.player_map or {},
+            'stats': game.player_stats,
+        })
+
+    @action(detail=True, methods=['get'], url_path=r'replay/(?P<key>end_a|end_b|seg-[A-Za-z0-9_-]{1,32})')
+    def replay_run(self, request, pk=None, key=None):
+        """Per-frame ball and player court positions plus bounces, strokes and points for one run."""
+        game = self.get_object()
+        try:
+            run = replay.get_run(game, key)
+            return Response({'run': replay.public_run(run, game), **replay.replay_data(run)})
+        except services.GameError as exc:
+            return _error(exc)
+
+    @action(detail=True, methods=['post', 'delete'], url_path=r'replay/(?P<key>end_a|end_b|seg-[A-Za-z0-9_-]{1,32})/players')
+    def replay_players(self, request, pk=None, key=None):
+        """POST ``{spans: [{from_frame, p1, p2}], stats_end?}``: who is in each slot; DELETE clears it."""
+        game = self.get_object()
+        try:
+            if request.method == 'DELETE':
+                replay.clear_assignment(game, key)
+            else:
+                body = request.data if isinstance(request.data, dict) else {}
+                replay.save_assignment(game, key, body.get('spans'), request.user, body.get('stats_end'))
+        except services.GameError as exc:
+            return _error(exc)
+        return Response({'player_map': game.player_map, 'stats': game.player_stats})
+
+
+class GameViewSet(ReplayMixin, viewsets.ModelViewSet):
     """Games for the requesting user's active connections."""
+
+    @action(detail=False, methods=['get'], url_path='my-stats')
+    def my_stats(self, request):
+        """The requesting player's stats across all their games that have per-person stats."""
+        return Response(replay.profile_summary(request.user))
 
     serializer_class = GameSerializer
     permission_classes = [IsAuthenticated]
@@ -150,7 +227,7 @@ class GameViewSet(viewsets.ModelViewSet):
         return Response(self.get_serializer(game).data)
 
 
-class DevGameViewSet(viewsets.ReadOnlyModelViewSet):
+class DevGameViewSet(ReplayMixin, viewsets.ReadOnlyModelViewSet):
     """Every game, for developers analysing pairs live or from recordings."""
 
     serializer_class = DevGameSerializer
@@ -185,36 +262,6 @@ class DevGameViewSet(viewsets.ReadOnlyModelViewSet):
         except services.GameError as exc:
             return _error(exc)
         return Response(self.get_serializer(game).data)
-
-    def _recording(self, game, end, kind):
-        cam_id = services.camera_for_end(game, end)
-        src = media.recording_path(get_field_manager(), game.recording_id, cam_id, kind)
-        if src is None:
-            raise Http404
-        return src
-
-    @action(detail=True, methods=['post'], url_path=r'video/(?P<end>end_a|end_b)/prepare')
-    def video_prepare(self, request, pk=None, end=None):
-        """Start (or check) conversion of a recording to browser-playable H.264; poll until ready."""
-        game = self.get_object()
-        kind = request.data.get('kind', 'raw') if isinstance(request.data, dict) else 'raw'
-        if kind not in media.KINDS:
-            return Response({'error': 'kind must be raw or annotated.'}, status=400)
-        src = self._recording(game, end, kind)
-        state = media.prepare(src)
-        return Response({**state, 'kind': kind, 'end': end, **media.video_info(src)})
-
-    @action(detail=True, methods=['get'], url_path=r'video/(?P<end>end_a|end_b)')
-    def video(self, request, pk=None, end=None):
-        """Stream the converted recording with HTTP Range support (for seeking)."""
-        game = self.get_object()
-        kind = request.query_params.get('kind', 'raw')
-        if kind not in media.KINDS:
-            raise Http404
-        web = media.web_path(self._recording(game, end, kind))
-        if not web.exists():
-            return Response({'error': 'Video is not converted yet; call prepare first.'}, status=409)
-        return media.ranged_file_response(request, web)
 
     @action(detail=True, methods=['get'])
     def export(self, request, pk=None):

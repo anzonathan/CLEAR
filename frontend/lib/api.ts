@@ -407,6 +407,8 @@ export interface Game {
   ended_at: string | null;
   analysis_status: AnalysisStatus;
   analysis: GameAnalysis | null;
+  /** Per-person stats once someone has said who is who on the replay. */
+  player_stats: GameStats | null;
   /** Data-collection game: a developer starts, pauses and resumes the recording. */
   dev_mode: boolean;
   /** Set when a developer rolled this game into a next one on the same cameras. */
@@ -486,6 +488,8 @@ export interface DevGame {
   ended_at: string | null;
   analysis_status: AnalysisStatus;
   analysis: GameAnalysis | null;
+  /** Per-person stats once someone has said who is who on the replay. */
+  player_stats: GameStats | null;
   /** Data-collection game: a developer starts, pauses and resumes the recording. */
   dev_mode: boolean;
   /** Set when a developer rolled this game into a next one on the same cameras. */
@@ -1095,4 +1099,177 @@ export async function uploadAnnotationVideo(
     else if (++retries > 3) throw new Error(body.error || 'Upload failed. Check your connection and try again.');
   }
   return request<AnnotationJobSummary>(`${url.replace(API_URL, '')}finish/`, { method: 'POST', body: JSON.stringify(job) });
+}
+
+// Replay and per-person stats. 'app' = the two players' API, 'dev' = developers.
+export type ReplayScope = 'app' | 'dev';
+const gameBase = (scope: ReplayScope, id: string) => `/api/${scope === 'dev' ? 'dev/games' : 'games'}/${id}`;
+
+export interface ReplayRun {
+  key: string;
+  label: string;
+  end: GameEnd;
+  fps: number;
+  start_frame: number;
+  end_frame: number | null;
+  coverage_pct: number | null;
+  calibrated: boolean;
+  assigned: boolean;
+}
+
+/** From ``from_frame`` on, which person is in tracker slot 1 (near half) and slot 2 (far half). */
+export interface PlayerSpan {
+  from_frame: number;
+  p1: string;
+  p2: string;
+}
+
+export interface PlayerMap {
+  runs?: Record<string, { spans: PlayerSpan[]; updated_by?: string; updated_at?: string }>;
+  stats_end?: GameEnd;
+}
+
+export interface PersonStats {
+  name: string;
+  tracked_s: number;
+  movement: {
+    duration_s: number;
+    smoothed_distance_m: number;
+    peak_speed_kmh: number;
+    avg_moving_speed_kmh: number;
+    moving_s: number;
+    rest_s: number;
+    work_rest_ratio: number | null;
+    lateral_pct: number;
+    sprint_count: number;
+    longest_sprint_s: number;
+    fatigue_slope_kmh_per_min: number | null;
+    heatmap: { cell_m: number; x_edges_m: number[]; y_edges_m: number[]; pct: number[][] } | null;
+  };
+  shots: {
+    landed: number;
+    in: number;
+    out: number;
+    close_calls: number;
+    in_pct: number | null;
+    avg_speed_kmh: number | null;
+    max_speed_kmh: number | null;
+  };
+  strokes: { forehand: number; backhand: number; overhead: number; two_handed_backhand: number; total: number };
+  points: { won: number; played: number };
+}
+
+export interface GameStats {
+  end: GameEnd;
+  end_label: string;
+  runs: string[];
+  run_labels: string[];
+  computed_at: string;
+  players: Record<string, PersonStats>;
+}
+
+export interface ReplayIndex {
+  runs: ReplayRun[];
+  players: { id: string; name: string }[];
+  player_map: PlayerMap;
+  stats: GameStats | null;
+}
+
+export interface ReplayData {
+  run: ReplayRun;
+  fps: number;
+  court_mode: 'singles' | 'doubles';
+  ball_states: Record<string, string>;
+  /** Columnar, one entry per analysed frame; null = not seen. Positions are court metres. */
+  tracks: {
+    frame: number[];
+    bx: (number | null)[];
+    by: (number | null)[];
+    bs: number[];
+    bv: (number | null)[];
+    p1x: (number | null)[];
+    p1y: (number | null)[];
+    p2x: (number | null)[];
+    p2y: (number | null)[];
+  };
+  bounces: {
+    frame: number;
+    x: number | null;
+    y: number | null;
+    call: 'IN' | 'OUT';
+    margin_cm: number | null;
+    doubt: boolean;
+    speed_kmh: number | null;
+    half: 'near' | 'far' | null;
+    line: string | null;
+  }[];
+  strokes: { frame: number; slot: 1 | 2; stroke: string; two_handed: boolean; x: number | null; y: number | null; confidence: number | null }[];
+  points: { frame: number; winner_slot: 1 | 2; reason: string; score: string }[];
+}
+
+export async function getReplayIndex(scope: ReplayScope, id: string) {
+  return request<ReplayIndex>(`${gameBase(scope, id)}/replay/`);
+}
+
+export async function getReplayData(scope: ReplayScope, id: string, key: string) {
+  return request<ReplayData>(`${gameBase(scope, id)}/replay/${key}/`);
+}
+
+export async function saveReplayPlayers(scope: ReplayScope, id: string, key: string, spans: PlayerSpan[], statsEnd?: GameEnd) {
+  return request<{ player_map: PlayerMap; stats: GameStats | null }>(`${gameBase(scope, id)}/replay/${key}/players/`, {
+    method: 'POST',
+    body: JSON.stringify({ spans, stats_end: statsEnd }),
+  });
+}
+
+export async function clearReplayPlayers(scope: ReplayScope, id: string, key: string) {
+  return request<{ player_map: PlayerMap; stats: GameStats | null }>(`${gameBase(scope, id)}/replay/${key}/players/`, {
+    method: 'DELETE',
+  });
+}
+
+export async function prepareGameVideo(scope: ReplayScope, id: string, end: GameEnd, kind: VideoKind) {
+  return request<VideoPrepare>(`${gameBase(scope, id)}/video/${end}/prepare/`, { method: 'POST', body: JSON.stringify({ kind }) });
+}
+
+export function gameVideoUrl(scope: ReplayScope, id: string, end: GameEnd, kind: VideoKind) {
+  return `${API_URL}${gameBase(scope, id)}/video/${end}/?kind=${kind}`;
+}
+
+export interface MyStats {
+  totals: {
+    games: number;
+    distance_m: number;
+    sprints: number;
+    in: number;
+    out: number;
+    in_pct: number | null;
+    won: number;
+    played: number;
+    strokes: number;
+    peak_speed_kmh: number;
+    max_shot_kmh: number;
+    tracked_s: number;
+  };
+  games: {
+    game_id: string;
+    title: string;
+    opponent: string | null;
+    scheduled_at: string;
+    end_label: string;
+    distance_m: number;
+    peak_speed_kmh: number;
+    sprints: number;
+    in: number;
+    out: number;
+    in_pct: number | null;
+    max_shot_kmh: number | null;
+    won: number;
+    played: number;
+    strokes: number;
+  }[];
+}
+
+export async function getMyStats() {
+  return request<MyStats>('/api/games/my-stats/');
 }

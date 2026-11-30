@@ -540,6 +540,9 @@ def _run_analysis(game_id, files, out_root, segments=None, full=None):
             done.update(_run_segments(game, manager, files, segments))
             analysis['segments'] = done
         Game.objects.filter(id=game_id).update(analysis_status='done', analysis=analysis)
+        from .replay import refresh_stats  # per-person stats follow the new analysis
+
+        refresh_stats(Game.objects.get(id=game_id))
     except Exception as exc:  # surface any pipeline failure to the dev UI
         log.exception('Analysis failed for game %s', game_id)
         game = Game.objects.filter(id=game_id).first()

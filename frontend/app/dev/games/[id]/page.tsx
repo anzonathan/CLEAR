@@ -20,6 +20,8 @@ import {
 import { END_LABEL, formatWhen, STATUS_LABEL } from '@/lib/game-format';
 import { CameraFeed, LiveCourt } from '@/components/LiveFeeds';
 import VideoTrimmer from '@/components/VideoTrimmer';
+import Replay from '@/components/Replay';
+import PlayerStats from '@/components/PlayerStats';
 
 const ENDS: GameEnd[] = ['end_a', 'end_b'];
 
@@ -368,6 +370,27 @@ export default function DevGamePage() {
           </div>
           {game.analysis_status === 'failed' && <p className="form-error">{game.analysis?.error ?? 'Analysis failed.'}</p>}
           {game.recorded > 0 && <VideoTrimmer game={game} onGameChange={setGame} />}
+          {game.analysis_status === 'done' && (
+            <>
+              <div className="panel">
+                <div className="section-heading">
+                  <h3>Replay</h3>
+                </div>
+                <Replay
+                  key={`${game.analysis?.finished_at ?? ''}-${Object.keys(game.analysis?.segments ?? {}).join(',')}`}
+                  scope="dev"
+                  gameId={game.id}
+                  onStats={(st) => setGame((g) => (g ? { ...g, player_stats: st } : g))}
+                />
+              </div>
+              <div className="panel">
+                <div className="section-heading">
+                  <h3>Player stats</h3>
+                </div>
+                <PlayerStats stats={game.player_stats} />
+              </div>
+            </>
+          )}
           {game.analysis?.cameras && (
             <div className="report-grid">
               {ENDS.map((e) => (reports[e] ? <ReportCard key={e} gameId={game.id} end={e} report={reports[e]!} /> : null))}

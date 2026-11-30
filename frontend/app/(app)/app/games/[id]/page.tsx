@@ -18,6 +18,10 @@ import {
 } from '@/lib/api';
 import { END_LABEL, formatWhen, STATUS_LABEL } from '@/lib/game-format';
 import CameraStreamer from '@/components/CameraStreamer';
+import Replay from '@/components/Replay';
+import PlayerStats from '@/components/PlayerStats';
+import { useAuth } from '@/lib/auth-context';
+import { GameStats } from '@/lib/api';
 
 const ENDS: GameEnd[] = ['end_a', 'end_b'];
 // Both cameras must stay online this long before the game starts by itself.
@@ -29,6 +33,8 @@ export default function GamePage() {
   const [game, setGame] = useState<Game | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const { user } = useAuth();
+  const [stats, setStats] = useState<GameStats | null>(null);
   const steadySinceRef = useRef<number | null>(null);
   const autoStartingRef = useRef(false);
 
@@ -316,9 +322,6 @@ export default function GamePage() {
                 {ENDS.map((end) => {
                   const r = done[end];
                   if (!r?.line_calling) return null;
-                  // Each end's camera sees its own player as the near player (P1), the most reliable track.
-                  const me = Object.values(r.players ?? {}).find((p) => p.player_id === 1);
-                  const mix = r.strokes?.enabled ? r.strokes.by_player['1'] : undefined;
                   return (
                     <div key={end} className="result-card">
                       <span className="eyebrow">{END_LABEL[end]}</span>
@@ -327,28 +330,6 @@ export default function GamePage() {
                         <div><dt>Out</dt><dd>{r.line_calling.out_calls}</dd></div>
                         <div><dt>Top speed</dt><dd>{r.ball_tracking?.max_speed_kmh ?? 0}<small> km/h</small></dd></div>
                       </dl>
-                      {me && (
-                        <>
-                          <span className="eyebrow">Player movement</span>
-                          <dl>
-                            <div><dt>Distance</dt><dd>{Math.round(me.distance_m)}<small> m</small></dd></div>
-                            <div><dt>Top run</dt><dd>{me.max_speed_kmh}<small> km/h</small></dd></div>
-                            {me.sprint_count !== undefined && <div><dt>Sprints</dt><dd>{me.sprint_count}</dd></div>}
-                            {me.lateral_pct !== undefined && <div><dt>Side to side</dt><dd>{Math.round(me.lateral_pct)}<small> %</small></dd></div>}
-                          </dl>
-                        </>
-                      )}
-                      {mix && (
-                        <>
-                          <span className="eyebrow">Strokes (experimental)</span>
-                          <dl>
-                            <div><dt>Forehands</dt><dd>{mix.forehand}</dd></div>
-                            <div><dt>Backhands</dt><dd>{mix.backhand}</dd></div>
-                            <div><dt>Serves / smashes</dt><dd>{mix.overhead}</dd></div>
-                            {mix.run_around_forehand > 0 && <div><dt>Ran around backhand</dt><dd>{mix.run_around_forehand}</dd></div>}
-                          </dl>
-                        </>
-                      )}
                     </div>
                   );
                 })}
@@ -370,6 +351,23 @@ export default function GamePage() {
             </p>
           )}
         </section>
+
+        {game.status === 'completed' && done && (
+          <>
+            <section className="panel game-replay" aria-labelledby="replay-h">
+              <div className="section-heading">
+                <h3 id="replay-h">Replay</h3>
+              </div>
+              <Replay scope="app" gameId={game.id} onStats={setStats} />
+            </section>
+            <section className="panel game-stats" aria-labelledby="stats-h">
+              <div className="section-heading">
+                <h3 id="stats-h">Your stats</h3>
+              </div>
+              <PlayerStats stats={stats ?? game.player_stats} meId={user ? String(user.id) : undefined} />
+            </section>
+          </>
+        )}
       </div>
     </div>
   );

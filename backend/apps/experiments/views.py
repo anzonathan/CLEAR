@@ -42,8 +42,9 @@ class BatchViewSet(viewsets.ViewSet):
 
     def list(self, request):
         batches = list(DataBatch.objects.all())
+        ann = services.annotation_status(batches)
         return Response({
-            'batches': [services.batch_data(b) for b in batches],
+            'batches': [services.batch_data(b, ann.get(b.id)) for b in batches],
             'leaks': services.leaks([b for b in batches if b.clip_ref]),
         })
 

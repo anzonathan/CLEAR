@@ -37,6 +37,8 @@ class DataBatch(models.Model):
     # clip ref {game_id, end, segment_id}. game_id doubles as the session, for leak checks.
     clip_key = models.CharField(max_length=120, unique=True, null=True, blank=True)
     clip_ref = models.JSONField(null=True, blank=True)
+    # Set for batches imported from an Annotate job made from an uploaded video (no game).
+    annotation_job_id = models.CharField(max_length=32, blank=True)
     # Values the last import wrote. A re-import only refreshes a field that still holds
     # this value, so a hand edit is never overwritten.
     imported = models.JSONField(default=dict, blank=True)

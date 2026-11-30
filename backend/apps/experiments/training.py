@@ -143,14 +143,17 @@ def batch_samples(b):
             lab = Path(s['labels'])
             out.append((s['image'], lab.read_text().splitlines() if lab.exists() else []))
         return out
-    if b.clip_ref:
+    if b.clip_ref or b.annotation_job_id:
         from apps.games import annotations
         from apps.games.models import AnnotationJob
 
-        jobs = annotations.jobs_for_clip(b.clip_ref, list(AnnotationJob.objects.filter(status='ready')))
-        if not jobs:
+        if b.annotation_job_id:
+            job = AnnotationJob.objects.filter(pk=b.annotation_job_id, status='ready').first()
+        else:
+            found = annotations.jobs_for_clip(b.clip_ref, list(AnnotationJob.objects.filter(status='ready')))
+            job = found[0] if found else None
+        if job is None:
             return []
-        job = jobs[0]
         w, h = float(job.width or 0), float(job.height or 0)
         if not w or not h:
             return []

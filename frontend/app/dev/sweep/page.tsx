@@ -354,6 +354,7 @@ export default function SweepPage() {
   const [bulkLabel, setBulkLabel] = useState('');
   const [bulkSplit, setBulkSplit] = useState('');
   const [showAdd, setShowAdd] = useState(false);
+  const [annotatedOnly, setAnnotatedOnly] = useState(false);
   const [form, setForm] = useState({ name: '', source: 'ucu', capture: '1080p60', holder: 'v1', split: 'train', labels: '', sessions: '', ball_frames: '', player_frames: '', bounces: '' });
 
   const [filter, setFilter] = useState<SweepFilter>(EMPTY_FILTER);
@@ -418,10 +419,23 @@ export default function SweepPage() {
     () =>
       (meta?.splits ?? []).map((s) => {
         const rows = batches.filter((b) => b.split === s.value);
-        return { ...s, count: rows.length, ball: rows.reduce((a, b) => a + (b.ball_frames ?? 0), 0), bounces: rows.reduce((a, b) => a + (b.bounces ?? 0), 0) };
+        return {
+          ...s,
+          count: rows.length,
+          ball: rows.reduce((a, b) => a + (b.ball_frames ?? 0), 0),
+          bounces: rows.reduce((a, b) => a + (b.bounces ?? 0), 0),
+          annotated: rows.reduce((a, b) => a + (b.annotation?.done ?? 0), 0),
+        };
       }),
     [meta, batches]
   );
+  // Annotated batches first (most frames done on top), then the rest in the order they were added.
+  const rows = useMemo(() => {
+    const done = (b: SweepBatch) => b.annotation?.done ?? -1;
+    const list = annotatedOnly ? batches.filter((b) => (b.annotation?.done ?? 0) > 0) : batches;
+    return [...list].sort((a, b) => done(b) - done(a) || a.created_at.localeCompare(b.created_at));
+  }, [batches, annotatedOnly]);
+  const annotatedCount = batches.filter((b) => (b.annotation?.done ?? 0) > 0).length;
   const exp = exps.find((e) => e.id === curExp) ?? exps[0] ?? null;
 
   if (loading || !meta) {
@@ -472,7 +486,10 @@ export default function SweepPage() {
     setBusy(true);
     importSweepClips()
       .then((r) => {
-        toast.success(`${r.created} new, ${r.updated} refreshed`, { description: `${r.clips} recorded clips checked. New ones start unassigned.` });
+        toast.success(`${r.created} new, ${r.updated} refreshed`, {
+          description: `${r.clips} recorded clips and ${r.jobs} uploaded-video annotation jobs checked. New ones start unassigned.`,
+        });
+        if (r.warning) toast.warning(r.warning);
         return loadBatches();
       })
       .catch((err) => toast.error('Could not import recordings', { description: (err as Error).message }))
@@ -709,7 +726,8 @@ export default function SweepPage() {
             <>
               <p>
                 One row per batch. <b>Import recordings</b> adds every recorded clip (each end and each trimmed segment)
-                with its capture quality and player frames labelled in Annotate. Imported clips start <b>unassigned</b>,
+                and every video you annotated from an upload, with its capture quality and the player frames marked done
+                in Annotate. Annotated batches are listed first. Imported clips start <b>unassigned</b>,
                 so put each one in a split. Ball frames and bounces are not labelled in the app: type those in, or add
                 TrackNet and Roboflow sets by hand.
               </p>
@@ -782,6 +800,10 @@ export default function SweepPage() {
           )}
 
           <div className="sw-row sw-bulk">
+            <label className="dp-check">
+              <input type="checkbox" checked={annotatedOnly} onChange={(e) => setAnnotatedOnly(e.target.checked)} />
+              Annotated only ({annotatedCount})
+            </label>
             <span className="muted sw-hint">{ticked.size} ticked</span>
             <input value={bulkLabel} onChange={(e) => setBulkLabel(e.target.value)} placeholder="Label, e.g. dusk" aria-label="Label for ticked batches" />
             <button type="button" className="btn btn-ghost dp-small" disabled={busy || !ticked.size} onClick={() => bulk(false)}>
@@ -811,11 +833,12 @@ export default function SweepPage() {
                     <input
                       type="checkbox"
                       aria-label="Tick all batches"
-                      checked={batches.length > 0 && batches.every((b) => ticked.has(b.id))}
-                      onChange={(e) => setTicked(e.target.checked ? new Set(batches.map((b) => b.id)) : new Set())}
+                      checked={rows.length > 0 && rows.every((b) => ticked.has(b.id))}
+                      onChange={(e) => setTicked(e.target.checked ? new Set(rows.map((b) => b.id)) : new Set())}
                     />
                   </th>
                   <th>Batch</th>
+                  <th>Annotated</th>
                   <th>Source</th>
                   <th>Capture</th>
                   <th>Holder</th>
@@ -833,13 +856,20 @@ export default function SweepPage() {
               <tbody>
                 {batches.length === 0 && (
                   <tr>
-                    <td colSpan={12} className="muted sw-wrap">
+                    <td colSpan={13} className="muted sw-wrap">
                       No batches yet. Import your recordings, or add a TrackNet or Roboflow set by hand. Put at least one
                       batch in each of val, test and unseen test before you train.
                     </td>
                   </tr>
                 )}
-                {batches.map((b) => (
+                {batches.length > 0 && rows.length === 0 && (
+                  <tr>
+                    <td colSpan={13} className="muted sw-wrap">
+                      No batch has annotated frames yet. Mark frames done in Annotate, then press Import recordings.
+                    </td>
+                  </tr>
+                )}
+                {rows.map((b) => (
                   <tr key={b.id} className={ticked.has(b.id) ? 'sel' : undefined}>
                     <td>
                       <input
@@ -863,6 +893,25 @@ export default function SweepPage() {
                         <Link href={`/dev/games/${b.clip_ref.game_id}`} className="muted">
                           game
                         </Link>
+                      )}
+                    </td>
+                    <td>
+                      {b.annotation ? (
+                        <Link
+                          href={`/dev/annotate/${b.annotation.job_id}`}
+                          className={`sw-ann ${b.annotation.done === 0 ? 'none' : b.annotation.done >= b.annotation.total ? 'full' : 'part'}`}
+                          title={`Open "${b.annotation.name || 'annotation job'}" in Annotate`}
+                        >
+                          {b.annotation.status === 'ready' ? `${b.annotation.done}/${b.annotation.total} done` : b.annotation.status}
+                        </Link>
+                      ) : b.set_status ? (
+                        <span className="muted sw-hint">{b.labelled.length ? `labels ${b.labelled.join(', ')}` : '—'}</span>
+                      ) : b.clip_ref ? (
+                        <Link href="/dev/data" className="muted sw-hint" title="Create an annotation job in Data prep">
+                          no job
+                        </Link>
+                      ) : (
+                        <span className="muted sw-hint">—</span>
                       )}
                     </td>
                     <td>{label(meta.sources, b.source)}</td>
@@ -920,7 +969,8 @@ export default function SweepPage() {
           <div className="sw-sums">
             {splitSums.map((s) => (
               <span key={s.value}>
-                <span className={`sw-pill sw-split-${s.value}`}>{s.label}</span> <b>{n(s.ball)}</b> ball fr · {n(s.bounces)} bounces ·{' '}
+                <span className={`sw-pill sw-split-${s.value}`}>{s.label}</span> <b>{n(s.annotated)}</b> annotated fr · {n(s.ball)} ball fr ·{' '}
+                {n(s.bounces)} bounces ·{' '}
                 {s.count} batch{s.count === 1 ? '' : 'es'}
               </span>
             ))}

@@ -125,6 +125,42 @@ class ImportTests(TestCase):
         self.assertEqual((out['created'], out['updated']), (0, 1))
         self.assertEqual((b.capture, b.player_frames), ('1080p60', 30))
 
+    def test_uploaded_video_jobs_import_and_report_annotation(self):
+        from apps.games.models import AnnotationJob
+        from apps.games.services import GameError
+
+        job = AnnotationJob.objects.create(
+            name='IMG_0310', source={'kind': 'upload', 'file_name': 'IMG_0310.mov'}, video_path='/x.mov', status='ready',
+            width=1920, height=1080, fps=30.0, frames=[300, 302, 304],
+            labels={'300': {'boxes': [], 'done': True}, '302': {'boxes': [], 'done': True}, '304': {'boxes': [], 'done': False}},
+        )
+        with mock.patch('apps.games.checklist.library_stages', side_effect=GameError('Camera service is unavailable.', status=503)):
+            out = services.import_clips(None)
+        self.assertEqual((out['created'], out['jobs'], out['clips']), (1, 1, 0))
+        self.assertIn('Camera service is unavailable', out['warning'])
+        b = DataBatch.objects.get()
+        self.assertEqual((b.name, b.annotation_job_id, b.capture, b.player_frames, b.split), ('IMG_0310', job.id, '1080p30', 2, 'unassigned'))
+        self.assertEqual(services.annotation_status([b])[b.id], {'job_id': job.id, 'name': 'IMG_0310', 'status': 'ready', 'done': 2, 'total': 3})
+
+        # More frames done later: a re-import refreshes the untouched count, no duplicate batch
+        job.labels['304']['done'] = True
+        job.save()
+        with mock.patch('apps.games.checklist.library_stages', return_value={'clips': []}):
+            out = services.import_clips(None)
+        self.assertEqual((out['created'], out['updated'], DataBatch.objects.count()), (0, 1, 1))
+        b.refresh_from_db()
+        self.assertEqual(b.player_frames, 3)
+
+    def test_clip_batch_reports_its_best_job(self):
+        from apps.games.models import AnnotationJob
+
+        ref = {'game_id': 'g1', 'end': 'end_a', 'segment_id': None}
+        b = _batch(clip_ref=ref)
+        self.assertEqual(services.annotation_status([b]), {})
+        job = AnnotationJob.objects.create(source={'kind': 'clip', **ref}, video_path='/x', frames=[1, 2], labels={'1': {'done': True}})
+        self.assertEqual(services.annotation_status([b])[b.id]['done'], 1)
+        self.assertEqual(services.annotation_status([b])[b.id]['job_id'], job.id)
+
     def test_capture_guess_from_upload_frames(self):
         job = mock.Mock(width=1920, height=1080, fps=59.94)
         self.assertEqual(services.guess_capture(False, job), '1080p60')
@@ -421,6 +457,9 @@ class TrainingRunnerTests(TestCase):
         training.GPU_BUSY_HOOK = lambda: ''
         self.addCleanup(setattr, training, 'GPU_BUSY_HOOK', None)
         training.POLL_S = 0.01
+        runner = mock.patch.object(training, 'ensure_runner')  # tests drive run_job themselves
+        runner.start()
+        self.addCleanup(runner.stop)
 
     def fake_child(self, script):
         """script: list of results per call; train calls write weights + results.csv, eval calls write scores."""

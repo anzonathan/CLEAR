@@ -122,8 +122,9 @@ def relabel(ids, label, add=True):
     return changed
 
 
-def batch_data(b):
+def batch_data(b, annotation=None):
     return {
+        'annotation': annotation, 'annotation_job_id': b.annotation_job_id,
         'id': b.id, 'name': b.name, 'source': b.source, 'capture': b.capture, 'holder': b.holder,
         'split': b.split, 'labels': b.labels or [], 'sessions': b.sessions, 'ball_frames': b.ball_frames,
         'player_frames': b.player_frames, 'bounces': b.bounces, 'notes': b.notes,
@@ -327,29 +328,63 @@ def guess_capture(live, job):
     return f'{res}p{fps}'
 
 
-def import_clips(user):
-    """One batch per recorded clip (each end's full recording and each trimmed segment).
+def _done_frames(job):
+    return sum(1 for v in (job.labels or {}).values() if v.get('done'))
 
-    New clips start in the 'unassigned' split so nothing enters a pool until you place it.
-    For a clip already imported, only fields you have not edited are refreshed. Player
-    frames come from the clip's annotation job (frames marked done). Ball frames and
-    bounces are not labelled in the app, so they stay as you set them.
+
+def _upsert(existing, key, auto, create, user):
+    """Create the batch for ``key`` or refresh the fields nobody edited. Returns 'created', 'updated' or ''."""
+    b = existing.get(key)
+    if b is None:
+        DataBatch.objects.create(clip_key=key, source='ucu', split='unassigned', imported=auto, labelled=['player'],
+                                 created_by=user if getattr(user, 'is_authenticated', False) else None, **create, **auto)
+        return 'created'
+    fields = []
+    for k, v in auto.items():
+        if getattr(b, k) == (b.imported or {}).get(k) and getattr(b, k) != v:
+            setattr(b, k, v)
+            fields.append(k)
+    for k, v in create.items():  # links (clip, annotation job) always follow the source
+        if getattr(b, k) != v:
+            setattr(b, k, v)
+            fields.append(k)
+    b.imported = auto
+    if not b.labelled:
+        b.labelled = ['player']
+        fields.append('labelled')
+    b.save(update_fields=fields + ['imported', 'updated_at'])
+    return 'updated' if fields else ''
+
+
+def import_clips(user):
+    """Batches for everything labelled or recordable on the server.
+
+    * one batch per recorded clip (each end's full recording and each trimmed segment);
+    * one batch per annotation job made from an uploaded video in Annotate (no game).
+
+    New batches start in the 'unassigned' split so nothing enters a pool until you place
+    it. On a re-import only fields you have not edited are refreshed. Player frames are
+    the frames marked done in Annotate. Ball frames and bounces are not labelled in the
+    app, so they stay as you set them. When the camera service is down, recorded clips
+    are skipped and uploaded-video jobs are still imported.
     """
     from apps.games import checklist
     from apps.games.models import AnnotationJob
     from apps.games.services import GameError
 
+    warning = ''
     try:
-        library = checklist.library_stages()
+        clips = checklist.library_stages()['clips']
     except GameError as exc:
-        raise SweepError(str(exc), status=getattr(exc, 'status', 400))
-    job_ids = {c['steps']['boxes'].get('job_id') for c in library['clips']} - {None}
+        clips, warning = [], f'Recorded clips skipped: {exc}'
+    job_ids = {c['steps']['boxes'].get('job_id') for c in clips} - {None}
     jobs = {j.id: j for j in AnnotationJob.objects.filter(id__in=job_ids)}
+    uploads = list(AnnotationJob.objects.filter(source__kind='upload').exclude(status='failed'))
 
-    created = updated = 0
+    out = {'created': 0, 'updated': 0, 'clips': len(clips), 'jobs': len(uploads), 'warning': warning}
     with transaction.atomic():
         existing = {b.clip_key: b for b in DataBatch.objects.select_for_update().exclude(clip_key=None)}
-        for c in library['clips']:
+        for c in clips:
             job = jobs.get(c['steps']['boxes'].get('job_id'))
             title = c.get('game_title') or ' vs '.join(p or '?' for p in c.get('players') or [])
             auto = {
@@ -358,27 +393,44 @@ def import_clips(user):
                 'sessions': 1,
                 'player_frames': c['steps']['boxes'].get('done_frames') or 0,
             }
-            b = existing.get(c['key'])
-            if b is None:
-                DataBatch.objects.create(
-                    clip_key=c['key'], clip_ref=c['ref'], source='ucu', split='unassigned', imported=auto,
-                    labelled=['player'],
-                    created_by=user if getattr(user, 'is_authenticated', False) else None, **auto,
-                )
-                created += 1
-                continue
-            fields = []
-            for k, v in auto.items():
-                if getattr(b, k) == (b.imported or {}).get(k) and getattr(b, k) != v:
-                    setattr(b, k, v)
-                    fields.append(k)
-            b.imported = auto
-            if not b.labelled:
-                b.labelled = ['player']
-                fields.append('labelled')
-            b.save(update_fields=fields + ['imported', 'updated_at'])
-            updated += bool(fields)
-    return {'created': created, 'updated': updated, 'clips': len(library['clips'])}
+            res = _upsert(existing, c['key'], auto, {'clip_ref': c['ref']}, user)
+            if res:
+                out[res] += 1
+        for job in uploads:
+            auto = {
+                'name': (job.name or (job.source or {}).get('file_name') or f'Upload {job.id[:6]}')[:160],
+                'capture': guess_capture(False, job),
+                'sessions': 1,
+                'player_frames': _done_frames(job),
+            }
+            res = _upsert(existing, f'job|{job.id}', auto, {'annotation_job_id': job.id}, user)
+            if res:
+                out[res] += 1
+    return out
+
+
+def annotation_status(batches):
+    """{batch id: {job_id, name, status, done, total}} for batches backed by an annotation job.
+
+    Recorded clips use their best job (most frames done); uploaded-video batches use their own.
+    """
+    from apps.games import annotations
+    from apps.games.models import AnnotationJob
+
+    if not any(b.clip_ref or b.annotation_job_id for b in batches):
+        return {}
+    jobs = list(AnnotationJob.objects.only('id', 'name', 'status', 'source', 'labels', 'frames', 'created_at', 'strokes'))
+    by_id = {j.id: j for j in jobs}
+    out = {}
+    for b in batches:
+        job = by_id.get(b.annotation_job_id) if b.annotation_job_id else None
+        if job is None and b.clip_ref:
+            found = annotations.jobs_for_clip(b.clip_ref, jobs)
+            job = found[0] if found else None
+        if job is not None:
+            out[b.id] = {'job_id': job.id, 'name': job.name, 'status': job.status,
+                         'done': _done_frames(job), 'total': len(job.frames or [])}
+    return out
 
 
 # ------------------------------------------------------------------ detector models

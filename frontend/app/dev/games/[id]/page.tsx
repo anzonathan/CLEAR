@@ -285,7 +285,7 @@ export default function DevGamePage() {
           <div className="dev-feeds">
             {ENDS.map((e) =>
               game.ends[e].camera ? (
-                <CameraFeed key={e} cameraId={game.ends[e].camera!.id} label={END_LABEL[e]} who={game.ends[e].user?.name} />
+                <CameraFeed key={e} cameraId={game.ends[e].camera!.id} label={END_LABEL[e]} who={game.ends[e].user?.name} controls />
               ) : null
             )}
           </div>

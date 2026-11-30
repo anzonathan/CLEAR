@@ -71,6 +71,12 @@ class CameraRegistry:
                 "ball": bool(overlays.get("ball", True)),
                 "court": bool(overlays.get("court", True)),
                 "anchors": bool(overlays.get("anchors", False)),
+                # Player layers: tracked P1/P2 boxes, speed + distance tag, pose skeleton, stroke label.
+                # Pose and strokes run a second model per frame, so they default to off.
+                "tracked": bool(overlays.get("tracked", True)),
+                "stats": bool(overlays.get("stats", True)),
+                "pose": bool(overlays.get("pose", False)),
+                "strokes": bool(overlays.get("strokes", False)),
             },
             "detector": {
                 "person": _clamp(item.get("person", detector.get("person", 0.35)), 0.05, 0.95),

@@ -100,6 +100,28 @@ class CameraViewSet(viewsets.ModelViewSet):
             return Response(camera)
         return Response({'error': 'Field manager not available'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
+    OVERLAY_KEYS = ('court', 'anchors', 'person', 'racket', 'ball', 'tracked', 'stats', 'pose', 'strokes')
+
+    @action(detail=True, methods=['post'], url_path='overlays')
+    def overlays(self, request, pk=None):
+        """``{layer: bool, ...}``: switch live overlay layers. Applies to a running feed at once.
+
+        Recordings always keep a clean raw video; overlays only change the live view and the
+        annotated recording.
+        """
+        manager = get_field_manager()
+        if not manager:
+            return Response({'error': 'Field manager not available'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        body = request.data if isinstance(request.data, dict) else {}
+        bad = [k for k in body if k not in self.OVERLAY_KEYS]
+        if bad or not body or not all(isinstance(v, bool) for v in body.values()):
+            return Response({'error': f'Send layer switches as true/false. Layers: {", ".join(self.OVERLAY_KEYS)}.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        camera = manager.update_camera(pk, overlays=body)
+        if camera is None:
+            return Response({'error': 'Camera not found'}, status=status.HTTP_404_NOT_FOUND)
+        return Response({'id': pk, 'overlays': camera.get('overlays', {})})
+
     @action(detail=True, methods=['get'], url_path='snapshot\\.jpg')
     def snapshot(self, request, pk=None):
         """Get a snapshot from the camera."""

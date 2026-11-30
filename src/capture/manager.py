@@ -31,6 +31,13 @@ from src.capture.recorder import CameraRecorder, RecordingSession, get_recording
 from src.detect.detector import FrameDetections, HybridTennisDetector
 from src.orientation import ensure_landscape
 from src.track.match_fuser import FusedCameraInput, MatchFuser, project_fused_to_image
+from src.track.player_tracker import PlayerState, PlayerTracker
+
+PLAYER_COLORS = {1: (255, 190, 40), 2: (200, 130, 255)}  # BGR, same as the fused markers
+# COCO-17 skeleton edges (keypoint index pairs)
+SKELETON = [(5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12),
+            (11, 13), (13, 15), (12, 14), (14, 16), (0, 5), (0, 6)]
+STROKE_TEXT = {"forehand": "FOREHAND", "backhand": "BACKHAND", "overhead": "OVERHEAD"}
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -79,6 +86,15 @@ class FieldCameraRuntime:
         self.viewers = 0
         self.started_at = time.time()
         self.last_log_ts = 0.0
+        # Player layers (see _update_players)
+        self.player_tracker = PlayerTracker(fps=self.target_fps)
+        self.players: Dict[int, PlayerState] = {}
+        self.keypoints: Dict[int, Optional[np.ndarray]] = {}
+        self.pose = None
+        self.pose_failed = False
+        self.live_strokes = None
+        self.stroke_flash: Dict[int, Tuple[str, float]] = {}  # pid -> (stroke type, shown until time)
+        self.stroke_counts: Dict[int, Dict[str, int]] = {}
 
     # ------------------------------------------------------------------ setup
     def start(self) -> None:
@@ -196,6 +212,10 @@ class FieldCameraRuntime:
                     dets = self.detector.detect(frame, frame_idx=self.frame_index, calibrator=cal)
             except Exception:
                 dets = FrameDetections(frame_idx=self.frame_index)
+            try:
+                self._update_players(frame, dets, camera, cal)
+            except Exception as exc:  # player layers must never stop the live feed
+                self._log_event("player_layers_error", {"error": str(exc)[:200]})
             self.frame_index += 1
             self.processed_seq = seq
             annotated = self._render(frame, dets, camera, cal)
@@ -243,6 +263,89 @@ class FieldCameraRuntime:
             if elapsed_ms < (1000.0 / self.target_fps):
                 time.sleep(max(0.0, (1000.0 / self.target_fps - elapsed_ms) / 1000.0))
 
+    # ------------------------------------------------------------------ players
+    def _update_players(
+        self,
+        frame: np.ndarray,
+        dets: FrameDetections,
+        camera: Dict[str, object],
+        cal: Optional[CourtCalibrator],
+    ) -> None:
+        """Track this camera's two players; add pose and live strokes when those layers are on."""
+        overlays = camera.get("overlays", {}) if isinstance(camera.get("overlays"), dict) else {}
+        # Speeds use the measured loop rate, not the target, so they stay right when inference is slow.
+        self.player_tracker.fps = max(1.0, self.fps or self.target_fps)
+        self.players = self.player_tracker.update(self.frame_index, dets.players, cal)
+        want_pose = bool(overlays.get("pose")) or bool(overlays.get("strokes"))
+        if not want_pose:
+            self.keypoints = {}
+            if self.live_strokes is not None:
+                self.live_strokes.reset()
+            return
+        if self.pose is None and not self.pose_failed:
+            from src.strokes.pose import load_pose_estimator
+
+            self.pose = load_pose_estimator(self.device)
+            self.pose_failed = self.pose is None
+        if self.pose is None:
+            self.keypoints = {}
+            return
+        live = {pid: st for pid, st in self.players.items() if st.coast_frames == 0}
+        self.keypoints = self.pose.estimate(frame, {pid: st.bbox for pid, st in live.items()}) if live else {}
+        if not overlays.get("strokes"):
+            return
+        if self.live_strokes is None:
+            from src.strokes.live import LiveStrokes
+
+            self.live_strokes = LiveStrokes(fps=self.player_tracker.fps)
+        self.live_strokes.fps = self.player_tracker.fps
+        for pid, st in live.items():
+            self.live_strokes.add(pid, self.frame_index, self.keypoints.get(pid), st.court_half)
+        for stroke in self.live_strokes.poll(self.frame_index):
+            self.stroke_flash[stroke.player_id] = (stroke.stroke, time.time() + 1.2)
+            counts = self.stroke_counts.setdefault(stroke.player_id, {})
+            counts[stroke.stroke] = counts.get(stroke.stroke, 0) + 1
+            self._log_event("stroke", {"player_id": stroke.player_id, "stroke": stroke.stroke,
+                                       "frame_index": stroke.frame, "confidence": stroke.confidence})
+
+    def _draw_players(self, out: np.ndarray, dets: FrameDetections, overlays: Dict[str, object], calibrated: bool) -> None:
+        tracked = {pid: st for pid, st in self.players.items() if st.coast_frames == 0}
+        if overlays.get("person", True):
+            # Everyone else (spectators, the next court) stays visible but faint.
+            for p in dets.players:
+                if any(_iou(p.bbox, st.bbox) > 0.5 for st in tracked.values()):
+                    continue
+                _draw_box(out, p.bbox, (150, 150, 150), f"person {p.conf:.2f}", 1)
+        now = time.time()
+        for pid, st in tracked.items():
+            color = PLAYER_COLORS.get(pid, (255, 255, 255))
+            label = "P1 NEAR" if pid == 1 else "P2 FAR"
+            if overlays.get("stats", True):
+                label += f"  {st.speed_kmh:.0f} km/h  {st.distance_m:.0f} m" if calibrated else "  (calibrate for speed)"
+            _draw_box(out, st.bbox, color, label, 3)
+            fu, fv = int(round(st.foot_uv[0])), int(round(st.foot_uv[1]))
+            cv2.ellipse(out, (fu, fv), (14, 5), 0, 0, 360, color, 2, cv2.LINE_AA)
+            flash = self.stroke_flash.get(pid)
+            if overlays.get("strokes") and flash and flash[1] > now:
+                text = STROKE_TEXT.get(flash[0], flash[0].upper())
+                x1, y1 = int(st.bbox[0]), int(st.bbox[1])
+                (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+                ty = max(th + 34, y1 - 30)
+                cv2.rectangle(out, (x1, ty - th - 8), (x1 + tw + 12, ty + 6), color, -1)
+                cv2.putText(out, text, (x1 + 6, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (18, 22, 28), 2, cv2.LINE_AA)
+
+    def _draw_pose(self, out: np.ndarray) -> None:
+        for pid, k in self.keypoints.items():
+            if k is None:
+                continue
+            color = PLAYER_COLORS.get(pid, (255, 255, 255))
+            ok = k[:, 2] >= 0.3
+            for a, b in SKELETON:
+                if ok[a] and ok[b]:
+                    cv2.line(out, (int(k[a, 0]), int(k[a, 1])), (int(k[b, 0]), int(k[b, 1])), color, 2, cv2.LINE_AA)
+            for j in np.flatnonzero(ok):
+                cv2.circle(out, (int(k[j, 0]), int(k[j, 1])), 3, (255, 255, 255), -1, cv2.LINE_AA)
+
     # ------------------------------------------------------------------ render
     def _render(
         self,
@@ -258,11 +361,16 @@ class FieldCameraRuntime:
         if overlays.get("court", True) and cal is not None and cal.H_court_to_img is not None:
             out = self._draw_court(out, cal, court_mode, bool(overlays.get("anchors", False)))
 
-        if overlays.get("person", True):
+        calibrated = cal is not None and cal.H_court_to_img is not None
+        if overlays.get("tracked", True):
+            self._draw_players(out, dets, overlays, calibrated)
+        elif overlays.get("person", True):
             for p in dets.players:
                 _draw_box(out, p.bbox, (255, 190, 40), f"PLAYER {p.conf:.2f}", 2)
                 fu, fv = int(round(p.foot_uv[0])), int(round(p.foot_uv[1]))
                 cv2.circle(out, (fu, fv), 4, (255, 190, 40), -1, cv2.LINE_AA)
+        if overlays.get("pose"):
+            self._draw_pose(out)
 
         if overlays.get("racket", True):
             for r in dets.rackets:
@@ -481,6 +589,12 @@ class FieldCameraRuntime:
                 "detector_mode": self.detector_mode,
                 "resolution": resolution,
                 "detections": dict(self.detections),
+                "players": {
+                    str(pid): {"speed_kmh": st.speed_kmh, "max_speed_kmh": st.max_speed_kmh,
+                               "distance_m": st.distance_m, "strokes": dict(self.stroke_counts.get(pid, {}))}
+                    for pid, st in self.players.items()
+                },
+                "pose": "on" if self.pose is not None else ("unavailable" if self.pose_failed else "off"),
                 "frame_index": self.frame_index,
                 "viewers": self.viewers,
                 "last_frame_age_s": round(max(0.0, time.time() - self.last_frame_ts), 2) if self.last_frame_ts else None,
@@ -1076,6 +1190,14 @@ def _resize_max_width(frame: np.ndarray, max_width: int) -> np.ndarray:
         return frame
     scale = max_width / float(w)
     return cv2.resize(frame, (max_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+
+
+def _iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
 
 
 def _draw_box(

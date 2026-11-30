@@ -231,6 +231,14 @@ export async function createCamera(data: { name: string; source?: string; rtsp_u
   });
 }
 
+/** Switch live overlay layers (court, person, racket, ball, tracked, stats, pose, strokes). */
+export async function setCameraOverlays(id: string, overlays: Record<string, boolean>) {
+  return request<{ id: string; overlays: Record<string, boolean> }>(`/api/field/cameras/${id}/overlays/`, {
+    method: 'POST',
+    body: JSON.stringify(overlays),
+  });
+}
+
 export async function updateCamera(id: string, data: Partial<Camera>) {
   return request<Camera>(`/api/field/cameras/${id}/`, {
     method: 'PATCH',

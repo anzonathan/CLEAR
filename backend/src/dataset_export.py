@@ -19,6 +19,9 @@ calibration, the pipeline analysis and all game metadata. Layout::
     roboflow/data.yaml                class names for the YOLO labels
     roboflow/images/<clip_id>_f<frame>.jpg
     roboflow/labels/<clip_id>_f<frame>.txt   YOLO pre-labels (normalised cx cy w h)
+    yolo_gt/images/<clip_id>_f<frame>.jpg    frames you labelled in the annotator (marked done)
+    yolo_gt/labels/<clip_id>_f<frame>.txt    your corrected player boxes, YOLO format
+    yolo_gt/data.yaml, yolo_gt/images.csv    class names; image -> clip, for splitting by clip
 
 Frame numbers are always frames of the source recording, so frame N in frames.csv,
 tracks.csv and the clip (at index N - start_frame) are the same image.
@@ -70,11 +73,45 @@ CLIP_COLUMNS = [
     "clip_id", "label", "game_id", "game_title", "players", "court_mode", "end", "camera_id",
     "segment_id", "start_s", "end_s", "start_frame", "end_frame", "fps", "width", "height",
     "frames_sampled", "raw", "overlay", "overlay_source", "analysis", "calibrated",
-    "gt_done_frames", "gt_strokes", "gt_strokes_done",
+    "gt_done_frames", "gt_strokes", "gt_strokes_done", "gt_images",
 ]
 FRAME_COLUMNS = ["image", "clip_id", "frame_idx", "clip_frame", "t_s", "t_clip_s", "game_id", "end", "labels"]
 
 Progress = Callable[[str], None]
+GT_COLUMNS = ["image", "clip_id", "game_id", "end", "frame_idx", "boxes"]
+
+
+def _write_gt_yolo(zf, clip_id: str, gt: Optional[Dict[str, object]], entry: Dict[str, object],
+                   rows: List[Dict[str, object]]) -> int:
+    """Write labelled frames and their YOLO player boxes under yolo_gt/. Returns the image count."""
+    if not gt:
+        return 0
+    cls = CLASSES.index("player")
+    w0, h0 = int(gt.get("width") or 0), int(gt.get("height") or 0)
+    n = 0
+    for fr in gt.get("frames") or []:
+        img = Path(fr["image"])
+        if not img.exists():
+            continue
+        w, h = w0, h0
+        if not (w and h):
+            im = cv2.imread(str(img))
+            if im is None:
+                continue
+            h, w = im.shape[:2]
+        name = f"{clip_id}_f{int(fr['frame']):06d}"
+        lines = []
+        for x1, y1, x2, y2 in fr.get("boxes") or []:
+            x1, x2 = max(0.0, min(x1, x2)), min(float(w), max(x1, x2))
+            y1, y2 = max(0.0, min(y1, y2)), min(float(h), max(y1, y2))
+            if x2 - x1 >= 1 and y2 - y1 >= 1:
+                lines.append(f"{cls} {(x1 + x2) / 2 / w:.6f} {(y1 + y2) / 2 / h:.6f} {(x2 - x1) / w:.6f} {(y2 - y1) / h:.6f}")
+        zf.write(img, f"yolo_gt/images/{name}.jpg", compress_type=zipfile.ZIP_STORED)
+        zf.writestr(f"yolo_gt/labels/{name}.txt", "\n".join(lines) + ("\n" if lines else ""))
+        rows.append({"image": f"{name}.jpg", "clip_id": clip_id, "game_id": entry.get("game_id"),
+                     "end": entry.get("end"), "frame_idx": int(fr["frame"]), "boxes": len(lines)})
+        n += 1
+    return n
 
 
 def clean_options(raw: Optional[Dict[str, object]]) -> Dict[str, object]:
@@ -346,7 +383,8 @@ def build_dataset(
         {clip_id, label, start_s, end_s, raw_path, live_overlay_path,
          analysis_dir, analysis_overlay_path, analysis_overlay_start_frame,
          calibration_path, meta: {...game / camera metadata...},
-         labels: {file name: text} | None, label_summary: {...} | None}
+         labels: {file name: text} | None, label_summary: {...} | None,
+         gt_yolo: {width, height, frames: [{frame, image (path), boxes: [[x1,y1,x2,y2]]}]} | None}
 
     ``analysis_dir`` is set only when its run covers exactly this clip's range.
     ``analysis_overlay_start_frame`` is the source frame the analysis overlay video starts at.
@@ -364,6 +402,7 @@ def build_dataset(
 
     entries: List[Dict[str, object]] = []
     frame_rows: List[Dict[str, object]] = []
+    gt_rows: List[Dict[str, object]] = []
     tmp_zip = out_zip.with_name(out_zip.stem + ".part.zip")
     stored, deflated = zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED
 
@@ -443,6 +482,7 @@ def build_dataset(
                         zf.writestr(f"{prefix}/labels/{name}", text)
                     entry["labels"] = f"{prefix}/labels"
                 entry.update(clip.get("label_summary") or {})
+                entry["gt_images"] = _write_gt_yolo(zf, clip_id, clip.get("gt_yolo"), entry, gt_rows)
 
                 entry["analysis"] = None
                 adir = Path(clip["analysis_dir"]) if clip.get("analysis_dir") else None
@@ -460,6 +500,15 @@ def build_dataset(
         rows = [{**e, "players": " vs ".join(p or "?" for p in (e.get("players") or []))} for e in entries]
         zf.writestr("clips.csv", _write_csv(CLIP_COLUMNS, rows))
         zf.writestr("frames.csv", _write_csv(FRAME_COLUMNS, frame_rows))
+        if gt_rows:
+            zf.writestr("yolo_gt/images.csv", _write_csv(GT_COLUMNS, gt_rows))
+            zf.writestr(
+                "yolo_gt/data.yaml",
+                "# CLEAR ground truth: frames you labelled in the annotator, with your corrected player boxes.\n"
+                "# Split by clip (images.csv), never by frame: frames of one clip are near-duplicates.\n"
+                "path: .\ntrain: images\nval: images\n"
+                f"nc: {len(CLASSES)}\nnames: [{', '.join(CLASSES)}]\n",
+            )
         zf.writestr(
             "roboflow/data.yaml",
             "# CLEAR pre-labels. Review in Roboflow before training.\n"
@@ -484,5 +533,6 @@ def build_dataset(
         "failed_clips": sum(1 for e in entries if e.get("error")),
         "frames": len(frame_rows),
         "labelled_frames": sum(1 for f in frame_rows if f.get("labels")),
+        "gt_images": len(gt_rows),
         "size_bytes": out_zip.stat().st_size,
     }

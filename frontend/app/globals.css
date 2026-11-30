@@ -2077,3 +2077,11 @@ body { background: var(--paper); }
 .xl-code { display: block; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--paper); padding: 6px 8px; border-radius: 6px; overflow-wrap: anywhere; user-select: all; }
 .xl-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .xl-old { font-size: 12px; margin: 0; }
+
+/* Live feed: overlay switches and per-player stats (dev game view) */
+.feed-layers { border: 0; margin: 8px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.feed-layers .dp-check { font-size: 12px; }
+.feed-players { margin: 6px 0 0; display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.feed-players div { display: flex; gap: 6px; }
+.feed-players dt { font-weight: 600; }
+.feed-players dd { margin: 0; }

@@ -24,3 +24,4 @@ data/annotations/*/frames/
 
 # Saved post-analysis datasets (local paths)
 notebooks/datasets/
+/backend/yolov8*.pt

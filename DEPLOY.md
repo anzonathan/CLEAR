@@ -93,6 +93,8 @@ Set these in Coolify, or in `.env` for plain Docker Compose.
 | `CLEAR_STROKES` | `1` | Pose-based stroke analysis (forehand / backhand / overhead) during offline analysis. `0` turns it off; analysis is about 1.5–2× slower with it on |
 | `CLEAR_POSE_WEIGHTS` | `/app/models/yolov8n-pose.pt` | Pose model. Baked into the backend image at build time, so the build needs internet access |
 
+**Live player layers.** Each camera's live view can show tracked P1/P2 boxes, speed and distance, a pose skeleton and live stroke labels. Switch them per camera under the live feeds in `/dev/games/<id>` (API: `POST /api/field/cameras/<id>/overlays/`). Skeleton and stroke labels run the pose model on every live frame and lower live FPS; they are off by default. The raw recording never has overlays.
+
 Do **not** set `NEXT_PUBLIC_WS_URL`. WebSockets use the page's own host, and the proxy routes `/ws/` to the backend.
 
 Phone encoding (resolution, quality, frame rate, adaptive floors) is **not** an environment variable. Developers set it in `/dev/streaming`, and it is stored in the database.

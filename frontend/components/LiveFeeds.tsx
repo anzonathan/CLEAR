@@ -1,6 +1,8 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import { getCameras, setCameraOverlays } from '@/lib/api';
 import { resolveWsUrl } from '@/lib/webrtc';
 import CourtDiagram from './CourtDiagram';
 
@@ -11,10 +13,72 @@ interface CamMeta {
   device?: string;
   detections?: Record<string, number>;
   calibration?: { ready?: boolean };
+  players?: Record<string, { speed_kmh: number; max_speed_kmh: number; distance_m: number; strokes: Record<string, number> }>;
+  pose?: 'on' | 'off' | 'unavailable';
+}
+
+const LAYERS: { key: string; label: string; hint?: string }[] = [
+  { key: 'tracked', label: 'Player IDs' },
+  { key: 'stats', label: 'Speed + distance' },
+  { key: 'pose', label: 'Skeleton', hint: 'Runs a pose model: lowers live FPS' },
+  { key: 'strokes', label: 'Stroke labels', hint: 'Experimental. Needs the pose model; labels show just after each swing' },
+  { key: 'person', label: 'Other people' },
+  { key: 'ball', label: 'Ball' },
+  { key: 'racket', label: 'Racket' },
+  { key: 'court', label: 'Court lines' },
+];
+
+/** Live overlay switches for one camera. The raw recording is always clean. */
+function OverlayToggles({ cameraId }: { cameraId: string }) {
+  const [layers, setLayers] = useState<Record<string, boolean> | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    getCameras()
+      .then((r) => setLayers(r.cameras.find((c) => c.id === cameraId)?.overlays ?? null))
+      .catch(() => setLayers(null));
+  }, [cameraId]);
+
+  if (!layers) return null;
+  const flip = async (key: string, on: boolean) => {
+    setBusy(true);
+    setLayers({ ...layers, [key]: on });
+    try {
+      const r = await setCameraOverlays(cameraId, { [key]: on });
+      setLayers(r.overlays);
+    } catch (err) {
+      setLayers({ ...layers, [key]: !on });
+      toast.error(err instanceof Error ? err.message : 'Could not change the overlay');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <fieldset className="feed-layers" disabled={busy}>
+      <legend className="sr-only">Overlay layers</legend>
+      {LAYERS.map((l) => (
+        <label key={l.key} className="dp-check" title={l.hint}>
+          <input type="checkbox" checked={layers[l.key] ?? false} onChange={(e) => flip(l.key, e.target.checked)} />
+          <span>{l.label}</span>
+        </label>
+      ))}
+    </fieldset>
+  );
 }
 
 /** One camera's annotated stream: JPEG frames as binary messages, stats as JSON. */
-export function CameraFeed({ cameraId, label, who }: { cameraId: string; label: string; who?: string }) {
+export function CameraFeed({
+  cameraId,
+  label,
+  who,
+  controls = false,
+}: {
+  cameraId: string;
+  label: string;
+  who?: string;
+  /** Show overlay switches and per-player live stats (developer view). */
+  controls?: boolean;
+}) {
   const [src, setSrc] = useState<string | null>(null);
   const [meta, setMeta] = useState<CamMeta | null>(null);
   const [stream, setStream] = useState<{ kbps?: number; width?: number; quality?: number; throttled?: boolean } | null>(null);
@@ -82,8 +146,26 @@ export function CameraFeed({ cameraId, label, who }: { cameraId: string; label: 
           {stream?.width ? <> · {stream.width}px q{Math.round((stream.quality ?? 0) * 100)}</> : null}
           {stream?.throttled && <> · <b className="warn">weak signal</b></>}
           {meta?.calibration && !meta.calibration.ready && <> · <b className="warn">uncalibrated</b></>}
+          {meta?.pose === 'unavailable' && <> · <b className="warn">pose model unavailable</b></>}
         </span>
       </figcaption>
+      {controls && meta?.players && Object.keys(meta.players).length > 0 && (
+        <dl className="feed-players">
+          {Object.entries(meta.players).map(([pid, p]) => {
+            const strokes = Object.entries(p.strokes ?? {});
+            return (
+              <div key={pid}>
+                <dt>{pid === '1' ? 'P1 near' : 'P2 far'}</dt>
+                <dd>
+                  {p.speed_kmh.toFixed(0)} km/h · top {p.max_speed_kmh.toFixed(0)} · {p.distance_m.toFixed(0)} m
+                  {strokes.length > 0 && <> · {strokes.map(([k, v]) => `${k} ${v}`).join(', ')}</>}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+      )}
+      {controls && <OverlayToggles cameraId={cameraId} />}
     </figure>
   );
 }

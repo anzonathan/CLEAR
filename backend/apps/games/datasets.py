@@ -142,7 +142,7 @@ def _clip_spec(game, sel, manager):
         'meta': meta,
     }
     full_overlay = full_dir / ANALYSIS_OVERLAY if full_done and full_dir else None
-    spec['labels'], spec['label_summary'] = _labels_for(sel)
+    spec['labels'], spec['label_summary'], spec['gt_yolo'] = _labels_for(sel)
 
     if sid is None:
         spec.update(clip_id=f'{game.id[:8]}_{end}_full', label=f'{game} · {END_LABEL[end]} full',
@@ -175,7 +175,7 @@ def _labels_for(sel, jobs=None):
 
     found = annotations.jobs_for_clip(sel, jobs)
     if not found:
-        return None, None
+        return None, None, None
     job = found[0]
     st = job.strokes or {}
     summary = {
@@ -184,7 +184,14 @@ def _labels_for(sel, jobs=None):
         'gt_strokes': len(st.get('items') or []),
         'gt_strokes_done': bool(st.get('done')),
     }
-    return annotations.label_files(job), summary
+    # Training set: every frame marked done, with its corrected player boxes (an empty frame is a negative).
+    gt_frames = [
+        {'frame': int(k), 'image': annotations.frame_path(job, int(k)),
+         'boxes': [b['bbox'] for b in v.get('boxes', [])]}
+        for k, v in sorted((job.labels or {}).items(), key=lambda kv: int(kv[0])) if v.get('done')
+    ]
+    gt_yolo = {'width': job.width, 'height': job.height, 'frames': gt_frames} if gt_frames else None
+    return annotations.label_files(job), summary, gt_yolo
 
 
 def create_export(user, raw_selection, options, name=''):

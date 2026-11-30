@@ -1104,3 +1104,55 @@ class ExportShareLinkTests(TestCase):
         self.export.status = 'running'
         self.export.save()
         self.assertEqual(self.client.post(self.url(), {}, format='json').status_code, 409)
+
+
+class TrainingSetAndOverlayTests(TestCase):
+    """YOLO ground-truth folder in exports; live overlay switches."""
+
+    def setUp(self):
+        ExportChecklistTests.setUp(self)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_export_has_yolo_folder_from_labelled_frames(self):
+        import cv2
+
+        from . import annotations
+
+        job = ExportChecklistTests._job(self, done_frames=3, frames=4)
+        job.width, job.height = 320, 180
+        job.labels['19']['boxes'] = []  # a done frame with nobody in it: a negative example
+        job.save()
+        for f in job.frames:
+            p = annotations.frame_path(job, f)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(p), np.zeros((180, 320, 3), np.uint8))
+        eid = ExportChecklistTests._export(self)
+        resp = self.client.get(f'/api/dev/datasets/{eid}/')
+        self.assertEqual(resp.json()['result']['gt_images'], 3)
+        z = zipfile.ZipFile(io.BytesIO(b''.join(self.client.get(f'/api/dev/datasets/{eid}/download/').streaming_content)))
+        names = set(z.namelist())
+        clip = f'{self.gid}_end_a_r1'
+        self.assertIn(f'yolo_gt/images/{clip}_f000015.jpg', names)
+        self.assertNotIn(f'yolo_gt/images/{clip}_f000021.jpg', names)  # not marked done
+        line = z.read(f'yolo_gt/labels/{clip}_f000015.txt').decode().split()
+        self.assertEqual(line[0], '1')  # class 1 = player
+        self.assertAlmostEqual(float(line[1]), 25 / 320, places=4)
+        self.assertEqual(z.read(f'yolo_gt/labels/{clip}_f000019.txt'), b'')
+        self.assertIn('names: [ball, player, racket]', z.read('yolo_gt/data.yaml').decode())
+        self.assertIn(clip, z.read('yolo_gt/images.csv').decode())
+
+    def test_overlay_switches(self):
+        calls = []
+
+        def update_camera(cid, **changes):
+            calls.append((cid, changes))
+            return {'id': cid, 'overlays': {'pose': True, 'tracked': True}}
+
+        self.manager.update_camera = update_camera
+        resp = self.client.post('/api/field/cameras/cam1/overlays/', {'pose': True}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(calls, [('cam1', {'overlays': {'pose': True}})])
+        self.assertEqual(self.client.post('/api/field/cameras/cam1/overlays/', {'nope': True}, format='json').status_code, 400)
+        self.assertEqual(self.client.post('/api/field/cameras/cam1/overlays/', {'pose': 'yes'}, format='json').status_code, 400)

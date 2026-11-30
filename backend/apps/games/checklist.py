@@ -112,6 +112,113 @@ def _job_steps(sel, jobs):
     return boxes, strokes
 
 
+def _steps(game, spec, sel, jobs):
+    """The four stages of one clip. Steps keep an ``updated`` time; callers drop it before replying."""
+    cal = spec.get('calibration_path')
+    calibrated = bool(cal and cal.exists())
+    boxes, strokes = _job_steps(sel, jobs)
+    return {
+        'analysed': _analysis_step(game, spec),
+        'calibrated': {'state': 'done' if calibrated else 'missing',
+                       'detail': 'Camera calibrated.' if calibrated else 'Camera not calibrated.',
+                       'updated': _mtime(cal) if calibrated else None,
+                       'camera_id': spec['meta'].get('camera_id')},
+        'boxes': boxes,
+        'strokes': strokes,
+    }
+
+
+def _light_spec(game, sel, manager):
+    """The parts of ``datasets._clip_spec`` the stages need, without reading labels or videos."""
+    end, sid = sel['end'], sel.get('segment_id')
+    cam = services.camera_for_end(game, end)
+    analysis = game.analysis or {}
+    spec = {'calibration_path': manager.registry.calibration_path(cam) if cam else None,
+            'analysis_dir': None, 'meta': {'camera_id': cam, 'segment_id': sid}}
+    if sid is None:
+        rep = (analysis.get('cameras') or {}).get(end)
+        if rep and not rep.get('error') and cam:
+            spec['analysis_dir'] = services.analysis_dir(game) / cam
+        return spec
+    seg = next((x for x in (game.segments or []) if x['id'] == sid), None)
+    rep = (analysis.get('segments') or {}).get(sid) or {}
+    if seg and rep and not rep.get('error'):
+        d = services.segment_dir(game, seg)
+        if (d / 'summary.json').exists():
+            spec['analysis_dir'] = d
+    return spec
+
+
+def _end_durations(game, manager):
+    """{end: seconds} of each end's recording, from the recording's meta.json."""
+    meta = (manager.get_recording(game.recording_id) or {}) if game.recording_id else {}
+    out = {}
+    for cam in meta.get('cameras') or []:
+        cid = str(cam.get('camera_id'))
+        end = 'end_a' if cid == game.camera_a_id else 'end_b' if cid == game.camera_b_id else None
+        if not end:
+            continue
+        if cam.get('duration_s'):
+            out[end] = float(cam['duration_s'])
+        elif cam.get('frames') and (cam.get('fps') or meta.get('fps')):
+            out[end] = round(cam['frames'] / float(cam.get('fps') or meta['fps']), 2)
+    return out
+
+
+def library_stages():
+    """Every recorded clip on the server (each end's full recording and each segment) with its stages.
+
+    Data prep shows this as one table, so gaps can be fixed before anything is exported.
+    """
+    from . import media, uploads
+
+    manager = services.require_manager()
+    games = (Game.objects.filter(status='completed').exclude(recording_id='')
+             .select_related('connection__user_a', 'connection__user_b').order_by('-started_at'))
+    jobs = list(AnnotationJob.objects.filter(source__kind='clip'))
+    rows = []
+    for game in games:
+        uploaded = uploads.is_upload_game(game)
+        durations = _end_durations(game, manager)
+        players = [u.name if u else None for u in (game.connection.user_a, game.connection.user_b)]
+        analysis = game.analysis or {}
+        for end in END_LABEL:
+            cam = services.camera_for_end(game, end)
+            if not cam or media.recording_path(manager, game.recording_id, cam, 'raw') is None:
+                continue
+            live_overlay = media.recording_path(manager, game.recording_id, cam, 'annotated') is not None
+            full_rep = (analysis.get('cameras') or {}).get(end)
+            full_done = bool(full_rep) and not full_rep.get('error')
+            clips = [(None, f'{END_LABEL[end]} · full recording', durations.get(end), None)]
+            clips += [(sg['id'], f'{END_LABEL[end]} · {sg["label"]}', round(sg['end_s'] - sg['start_s'], 2), sg)
+                      for sg in (game.segments or []) if sg['end'] == end]
+            for sid, label, dur, seg in clips:
+                sel = {'game_id': game.id, 'end': end, 'segment_id': sid}
+                steps = _steps(game, _light_spec(game, sel, manager), sel, jobs)
+                for st in steps.values():
+                    st.pop('updated', None)
+                rep = (analysis.get('segments') or {}).get(sid) if sid else full_rep
+                if rep and rep.get('error') and steps['analysed']['state'] == 'missing':
+                    steps['analysed']['detail'] = f'Analysis failed: {rep["error"][:200]}'
+                    steps['analysed']['failed'] = True
+                seg_done = bool(rep) and not rep.get('error')
+                rows.append({
+                    'key': f'{game.id}|{end}|{sid or ""}',
+                    'ref': sel, 'game_id': game.id, 'game_title': game.title, 'players': players,
+                    'started_at': game.started_at, 'court_mode': game.court_mode, 'dev_mode': game.dev_mode,
+                    'label': label, 'end_label': END_LABEL[end], 'kind': 'segment' if sid else 'full',
+                    'source': 'upload' if uploaded else 'live', 'uploaded': uploaded,
+                    'duration_s': dur, 'start_s': seg['start_s'] if seg else 0.0, 'end_s': seg['end_s'] if seg else None,
+                    'segments_on_end': sum(1 for x in (game.segments or []) if x['end'] == end),
+                    'overlay': 'analysis' if (seg_done or full_done) else 'live' if live_overlay else None,
+                    'steps': steps,
+                    'ready': all(st['state'] == 'done' for st in steps.values()),
+                })
+    counts = {s: {k: sum(1 for r in rows if r['steps'][s]['state'] == k) for k in ('done', 'partial', 'running', 'missing')}
+              for s in STEPS}
+    return {'clips': rows, 'counts': counts, 'ready': sum(1 for r in rows if r['ready'])}
+
+
 def export_checklist(export):
     manager = services.require_manager()
     games = {g.id: g for g in Game.objects.filter(id__in={c['game_id'] for c in export.clips})
@@ -137,18 +244,8 @@ def export_checklist(export):
                        steps={s: {'state': 'missing', 'detail': str(exc)} for s in STEPS}, exported=None, stale=[])
             clips.append(row)
             continue
-        cal = spec.get('calibration_path')
-        calibrated = bool(cal and cal.exists())
-        boxes, strokes = _job_steps(sel, jobs)
-        steps = {
-            'analysed': _analysis_step(game, spec),
-            'calibrated': {'state': 'done' if calibrated else 'missing',
-                           'detail': 'Camera calibrated.' if calibrated else 'Camera not calibrated.',
-                           'updated': _mtime(cal) if calibrated else None,
-                           'camera_id': spec['meta'].get('camera_id')},
-            'boxes': boxes,
-            'strokes': strokes,
-        }
+        steps = _steps(game, spec, sel, jobs)
+        boxes, strokes = steps['boxes'], steps['strokes']
         exported = in_zip.get(spec['clip_id'])
         stale = []
         if built is not None:

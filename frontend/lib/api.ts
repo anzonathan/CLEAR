@@ -882,6 +882,41 @@ export interface ExportChecklist {
   needs_reexport: boolean;
 }
 
+/** One recorded clip (a full end or a trimmed segment) with its stages, for the Data prep table. */
+export interface LibraryClip {
+  key: string;
+  ref: ClipRef;
+  game_id: string;
+  game_title: string;
+  players: (string | null)[];
+  started_at: string | null;
+  court_mode: 'singles' | 'doubles';
+  dev_mode: boolean;
+  label: string;
+  end_label: string;
+  kind: 'full' | 'segment';
+  source: 'live' | 'upload';
+  uploaded: boolean;
+  /** Seconds; null when a full recording's length is unknown. */
+  duration_s: number | null;
+  start_s: number;
+  end_s: number | null;
+  segments_on_end: number;
+  overlay: 'analysis' | 'live' | null;
+  steps: Record<ChecklistStepName, ChecklistStep & { failed?: boolean }>;
+  ready: boolean;
+}
+
+export interface LibraryStages {
+  clips: LibraryClip[];
+  counts: Record<ChecklistStepName, Record<StepState, number>>;
+  ready: number;
+}
+
+export async function getLibraryStages() {
+  return request<LibraryStages>('/api/dev/datasets/stages/');
+}
+
 export async function getExportChecklist(exportId: string) {
   return request<ExportChecklist>(`/api/dev/datasets/${exportId}/checklist/`);
 }

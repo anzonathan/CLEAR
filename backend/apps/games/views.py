@@ -472,6 +472,14 @@ class DatasetExportViewSet(viewsets.ModelViewSet):
     def defaults(self, request):
         return Response(datasets.selection_options())
 
+    @action(detail=False, methods=['get'])
+    def stages(self, request):
+        """Every recorded clip with its stages (source, trimmed, calibrated, analysed, labelled)."""
+        try:
+            return Response(checklist.library_stages())
+        except services.GameError as exc:
+            return _error(exc)
+
     @action(detail=True, methods=['get'])
     def checklist(self, request, pk=None):
         """Per clip: analysed / calibrated / boxes / strokes, what the ZIP holds, what changed since."""

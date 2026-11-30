@@ -849,6 +849,25 @@ class ExportChecklistTests(TestCase):
             video_path='/x.mp4', start_frame=15, end_frame=30, status='ready', fps=30.0, frames=fr, labels=labels,
         )
 
+    def test_library_stages_cover_every_recorded_clip(self):
+        self._job(done_frames=4, frames=4)  # boxes done for segment r1, no strokes yet
+        body = self.client.get('/api/dev/datasets/stages/').json()
+        rows = {r['key']: r for r in body['clips']}
+        full, seg = rows[f'{self.game.id}|end_a|'], rows[f'{self.game.id}|end_a|r1']
+        self.assertEqual(len(rows), 2)  # End B has no recording file
+        self.assertEqual((full['kind'], full['source'], full['segments_on_end']), ('full', 'live', 1))
+        self.assertEqual((seg['kind'], seg['duration_s'], seg['start_s']), ('segment', 0.5, 0.5))
+        self.assertEqual(seg['steps']['boxes']['state'], 'done')
+        self.assertEqual(seg['steps']['strokes']['state'], 'missing')
+        self.assertEqual(full['steps']['boxes']['state'], 'missing')
+        self.assertEqual(seg['steps']['analysed']['state'], 'missing')
+        self.assertFalse(seg['ready'])
+        self.assertEqual(body['counts']['boxes']['done'], 1)
+        self.assertNotIn('updated', seg['steps']['boxes'])
+        c = APIClient()
+        c.force_authenticate(self.game.created_by)
+        self.assertEqual(c.get('/api/dev/datasets/stages/').status_code, 403)
+
     def test_checklist_reports_missing_steps(self):
         eid = self._export()
         body = self.client.get(f'/api/dev/datasets/{eid}/checklist/').json()

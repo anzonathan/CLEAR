@@ -1877,8 +1877,6 @@ body { background: var(--paper); }
 .dp-check > span b { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dp-check > span .muted { font-size: 12px; }
 .dp-disabled { opacity: .5; cursor: not-allowed; }
-.dp-game { padding: 12px 0; box-shadow: inset 0 -1px 0 var(--border); }
-.dp-game:last-child { box-shadow: none; }
 .dp-game-head { display: flex; align-items: center; gap: 12px; }
 .dp-game-head .dp-check { flex: 1; }
 .dp-clips { list-style: none; margin: 8px 0 0; padding: 0 0 0 26px; display: flex; flex-direction: column; }
@@ -2132,3 +2130,14 @@ body { background: var(--paper); }
 .cy-table th, .cy-table td { padding: 6px 10px; border-bottom: 1px solid var(--line, rgba(0,0,0,.08)); text-align: right; white-space: nowrap; }
 .cy-table th:first-child, .cy-table td:first-child { text-align: left; }
 .cy-table thead th { font-weight: 600; }
+
+/* Data prep stage table: full width, actions and export panels below it */
+.dp-layout-table { grid-template-columns: minmax(0, 1fr); }
+.dp-layout-table .dp-side { position: static; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); align-items: start; }
+.dp-ready-count { font-size: 13px; }
+.dp-filters .btn { white-space: nowrap; }
+.dp-table td:first-child { width: 28px; }
+.dp-table .dp-game-row td, .dp-table .dp-game-row th { background: var(--paper); border-bottom: 1px solid var(--border); padding: 8px 4px; }
+.dp-table .dp-game-row .dp-game-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.dp-table .dp-game-row .dp-game-head > span { display: flex; flex-direction: column; gap: 2px; color: var(--text); }
+.dp-table tbody + tbody .dp-game-row td, .dp-table tbody + tbody .dp-game-row th { border-top: 10px solid transparent; background-clip: padding-box; }

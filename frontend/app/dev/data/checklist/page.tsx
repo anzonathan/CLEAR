@@ -7,105 +7,20 @@ import { toast } from 'sonner';
 import {
   AnnotationOptions,
   ChecklistClip,
-  ChecklistStep,
-  ChecklistStepName,
   ExportChecklist,
-  StepState,
   analyzeClips,
   createAnnotationJobs,
   getExportChecklist,
   reexportDataset,
 } from '@/lib/api';
 import { formatWhen } from '@/lib/game-format';
+import StageCell, { STAGES, needsWork } from '@/components/StageCell';
 
-const STEPS: { key: ChecklistStepName; label: string }[] = [
-  { key: 'analysed', label: 'Analysed' },
-  { key: 'calibrated', label: 'Calibrated' },
-  { key: 'boxes', label: 'Player boxes' },
-  { key: 'strokes', label: 'Strokes' },
-];
-
-const STATE_LABEL: Record<StepState, string> = { done: 'Done', partial: 'Partly', running: 'Running', missing: 'Missing' };
-const STATE_CLASS: Record<StepState, string> = {
-  done: 'analysis-done',
-  partial: 'analysis-running',
-  running: 'analysis-running',
-  missing: 'analysis-failed',
-};
+const STEPS = STAGES;
 
 const ANNOTATION_DEFAULTS: AnnotationOptions = { step: 2, max_frames: 600, prelabel: true };
 
-const needs = (s: ChecklistStep) => s.state === 'missing' || s.state === 'partial';
-
-function StepCell({
-  clip,
-  step,
-  name,
-  busy,
-  onAnalyse,
-  onCreateJob,
-}: {
-  clip: ChecklistClip;
-  step: ChecklistStep;
-  name: ChecklistStepName;
-  busy: boolean;
-  onAnalyse: (c: ChecklistClip[]) => void;
-  onCreateJob: (c: ChecklistClip[]) => void;
-}) {
-  let fix: React.ReactNode = null;
-  if (clip.available && step.state !== 'done' && step.state !== 'running') {
-    if (name === 'analysed') {
-      fix = (
-        <button type="button" className="btn btn-ghost dp-small" disabled={busy} onClick={() => onAnalyse([clip])}>
-          Analyse
-        </button>
-      );
-    } else if (name === 'calibrated') {
-      // Uploaded recordings have no live camera: calibrate them on a frame from the game page.
-      fix = (
-        <Link
-          className="btn btn-ghost dp-small"
-          href={clip.uploaded ? `/dev/games/${clip.game_id}` : `/dev/games/${clip.game_id}/calibrate/${clip.ref.end}`}
-        >
-          Calibrate
-        </Link>
-      );
-    } else if (!step.job_id) {
-      fix =
-        name === 'boxes' ? (
-          <button type="button" className="btn btn-ghost dp-small" disabled={busy} onClick={() => onCreateJob([clip])}>
-            Create job
-          </button>
-        ) : (
-          <span className="muted cl-hint">Create a job under Player boxes first</span>
-        );
-    } else {
-      fix = (
-        <Link
-          className="btn btn-ghost dp-small"
-          href={`/dev/annotate/${step.job_id}${name === 'strokes' ? '?mode=strokes' : ''}`}
-        >
-          {name === 'boxes' ? 'Label boxes' : 'Label strokes'}
-        </Link>
-      );
-    }
-  } else if (step.job_id && (name === 'boxes' || name === 'strokes') && step.state === 'done') {
-    fix = (
-      <Link className="btn btn-ghost dp-small" href={`/dev/annotate/${step.job_id}${name === 'strokes' ? '?mode=strokes' : ''}`}>
-        Open
-      </Link>
-    );
-  }
-  return (
-    <td>
-      <div className="cl-cell">
-        <span className={`status-chip ${STATE_CLASS[step.state]}`}>{STATE_LABEL[step.state]}</span>
-        <span className="muted cl-detail">{step.detail}</span>
-        {fix}
-      </div>
-    </td>
-  );
-}
+const needs = needsWork;
 
 function ChecklistPage() {
   const params = useSearchParams();
@@ -320,14 +235,14 @@ function ChecklistPage() {
                     </span>
                   </th>
                   {STEPS.map((s) => (
-                    <StepCell
+                    <StageCell
                       key={s.key}
                       clip={c}
                       step={c.steps[s.key]}
                       name={s.key}
                       busy={busy}
-                      onAnalyse={analyse}
-                      onCreateJob={createJobs}
+                      onAnalyse={() => analyse([c])}
+                      onCreateJob={() => createJobs([c])}
                     />
                   ))}
                   <td>

@@ -5,74 +5,43 @@ import Link from 'next/link';
 import { toast } from 'sonner';
 import {
   analyzeClips,
+  createAnnotationJobs,
   createDatasetExport,
   datasetDownloadUrl,
   deleteDatasetExport,
   getDatasetDefaults,
   getDatasetExports,
-  getDevGames,
-  ClipRef,
+  getLibraryStages,
+  AnnotationOptions,
+  ChecklistStepName,
   DatasetExport,
   DatasetOptions,
-  DevGame,
-  GameEnd,
+  LibraryClip,
+  LibraryStages,
 } from '@/lib/api';
-import { END_LABEL, formatWhen } from '@/lib/game-format';
+import { formatWhen } from '@/lib/game-format';
 import ExportLinks from '@/components/ExportLinks';
+import StageCell from '@/components/StageCell';
 
-const ENDS: GameEnd[] = ['end_a', 'end_b'];
+/** Stage columns in the order the work happens: calibrate, analyse, then label. */
+const COLUMNS: { key: ChecklistStepName; label: string }[] = [
+  { key: 'calibrated', label: 'Calibrated' },
+  { key: 'analysed', label: 'Analysed' },
+  { key: 'boxes', label: 'Player boxes' },
+  { key: 'strokes', label: 'Strokes' },
+];
 
-interface ClipRow {
-  key: string;
-  ref: ClipRef;
-  label: string;
-  /** Seconds, or null for a whole recording (length unknown until export). */
-  duration: number | null;
-  analysed: boolean;
-  failed: boolean;
-  overlay: 'analysis' | 'live' | null;
-}
-
-const keyOf = (c: ClipRef) => `${c.game_id}|${c.end}|${c.segment_id ?? ''}`;
-
-function clipsFor(g: DevGame): ClipRow[] {
-  const rows: ClipRow[] = [];
-  for (const end of ENDS) {
-    const vids = g.videos?.[end];
-    if (!vids?.raw) continue;
-    const full = g.analysis?.cameras?.[end];
-    const fullDone = !!full && !full.error;
-    const ref = { game_id: g.id, end, segment_id: null };
-    rows.push({
-      key: keyOf(ref),
-      ref,
-      label: `${END_LABEL[end]} · full recording`,
-      duration: null,
-      analysed: fullDone,
-      failed: !!full?.error,
-      overlay: fullDone ? 'analysis' : vids.annotated ? 'live' : null,
-    });
-    for (const s of g.segments.filter((x) => x.end === end)) {
-      const rep = g.analysis?.segments?.[s.id];
-      const segRef = { game_id: g.id, end, segment_id: s.id };
-      rows.push({
-        key: keyOf(segRef),
-        ref: segRef,
-        label: `${END_LABEL[end]} · ${s.label}`,
-        duration: s.end_s - s.start_s,
-        analysed: !!rep && !rep.error,
-        failed: !!rep?.error,
-        overlay: (rep && !rep.error) || fullDone ? 'analysis' : vids.annotated ? 'live' : null,
-      });
-    }
-  }
-  return rows;
-}
+const ANNOTATION_DEFAULTS: AnnotationOptions = { step: 2, max_frames: 600, prelabel: true };
 
 function fmtDur(s: number) {
   const m = Math.floor(s / 60);
   const sec = Math.round(s % 60);
   return m ? `${m}m ${String(sec).padStart(2, '0')}s` : `${sec}s`;
+}
+
+function fmtClock(s: number) {
+  const m = Math.floor(s / 60);
+  return `${m}:${(s - m * 60).toFixed(1).padStart(4, '0')}`;
 }
 
 function fmtBytes(n: number) {
@@ -81,25 +50,27 @@ function fmtBytes(n: number) {
   return `${Math.max(1, Math.round(n / 1e3))} KB`;
 }
 
-const pairName = (g: DevGame) => g.players.map((p) => p?.name ?? '?').join(' vs ');
+const pairName = (c: LibraryClip) => c.players.map((p) => p ?? '?').join(' vs ');
+const doneCount = (c: LibraryClip) => COLUMNS.filter((col) => c.steps[col.key].state === 'done').length;
 
 export default function DataPrepPage() {
-  const [games, setGames] = useState<DevGame[]>([]);
+  const [stages, setStages] = useState<LibraryStages | null>(null);
   const [exports, setExports] = useState<DatasetExport[]>([]);
   const [options, setOptions] = useState<DatasetOptions | null>(null);
   const [classes, setClasses] = useState<string[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
   const [segmentsOnly, setSegmentsOnly] = useState(false);
+  const [readyOnly, setReadyOnly] = useState(false);
   const [name, setName] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [sharing, setSharing] = useState<string | null>(null);
 
-  const loadGames = useCallback(
+  const loadStages = useCallback(
     () =>
-      getDevGames('completed')
-        .then(setGames)
+      getLibraryStages()
+        .then(setStages)
         .catch((err) => toast.error('Could not load recordings', { description: err.message })),
     []
   );
@@ -110,7 +81,7 @@ export default function DataPrepPage() {
 
   useEffect(() => {
     Promise.all([
-      loadGames(),
+      loadStages(),
       loadExports(),
       getDatasetDefaults()
         .then((d) => {
@@ -119,34 +90,51 @@ export default function DataPrepPage() {
         })
         .catch((err) => toast.error('Could not load export settings', { description: err.message })),
     ]).finally(() => setLoading(false));
-  }, [loadGames, loadExports]);
+  }, [loadStages, loadExports]);
 
-  // Poll while an export builds or a game is being analysed.
+  const clips = useMemo(() => stages?.clips ?? [], [stages]);
+
+  // Poll while an export builds, or analysis / frame extraction runs.
   const exporting = exports.some((e) => e.status === 'queued' || e.status === 'running');
-  const analysing = games.some((g) => g.analysis_status === 'running');
+  const working = clips.some((c) => Object.values(c.steps).some((s) => s.state === 'running'));
   useEffect(() => {
-    if (!exporting && !analysing) return;
+    if (!exporting && !working) return;
     const t = window.setInterval(() => {
       if (exporting) loadExports();
-      if (analysing) loadGames();
+      if (working) loadStages();
     }, 3000);
     return () => window.clearInterval(t);
-  }, [exporting, analysing, loadExports, loadGames]);
+  }, [exporting, working, loadExports, loadStages]);
 
-  const library = useMemo(() => {
+  const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return games
-      .map((g) => ({ game: g, clips: clipsFor(g).filter((c) => !segmentsOnly || c.ref.segment_id) }))
-      .filter(({ game, clips }) => clips.length > 0 && (!q || `${pairName(game)} ${game.title} ${game.id}`.toLowerCase().includes(q)))
-      .sort((a, b) => (b.game.started_at ?? '').localeCompare(a.game.started_at ?? ''));
-  }, [games, query, segmentsOnly]);
+    return clips.filter(
+      (c) =>
+        (!segmentsOnly || c.kind === 'segment') &&
+        (!readyOnly || c.ready) &&
+        (!q || `${pairName(c)} ${c.game_title} ${c.game_id} ${c.label}`.toLowerCase().includes(q))
+    );
+  }, [clips, query, segmentsOnly, readyOnly]);
 
-  const allRows = useMemo(() => new Map(games.flatMap(clipsFor).map((c) => [c.key, c])), [games]);
-  const chosen = Array.from(selected).map((k) => allRows.get(k)).filter((c): c is ClipRow => !!c);
+  const groups = useMemo(() => {
+    const out: { gameId: string; rows: LibraryClip[] }[] = [];
+    for (const c of visible) {
+      const last = out[out.length - 1];
+      if (last && last.gameId === c.game_id) last.rows.push(c);
+      else out.push({ gameId: c.game_id, rows: [c] });
+    }
+    return out;
+  }, [visible]);
+
+  const byKey = useMemo(() => new Map(clips.map((c) => [c.key, c])), [clips]);
+  const chosen = Array.from(selected).map((k) => byKey.get(k)).filter((c): c is LibraryClip => !!c);
   const refs = chosen.map((c) => c.ref);
-  const segSeconds = chosen.reduce((s, c) => s + (c.duration ?? 0), 0);
-  const fullCount = chosen.filter((c) => c.duration === null).length;
+  const segSeconds = chosen.reduce((s, c) => s + (c.kind === 'segment' ? c.duration_s ?? 0 : 0), 0);
+  const fullCount = chosen.filter((c) => c.kind === 'full').length;
   const estFrames = options ? Math.round(segSeconds * options.frames_fps) : 0;
+  const chosenNoJob = chosen.filter((c) => c.steps.boxes.state === 'missing' && !c.steps.boxes.job_id);
+  const chosenNotReady = chosen.filter((c) => !c.ready).length;
+  const readyVisible = visible.filter((c) => c.ready);
 
   const toggle = (keys: string[], on: boolean) =>
     setSelected((prev) => {
@@ -155,20 +143,33 @@ export default function DataPrepPage() {
       return next;
     });
 
-  const handleAnalyse = async () => {
+  const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     try {
-      const res = await analyzeClips(refs);
-      const errs = Object.entries(res.errors);
-      if (res.started.length) toast.success(`Analysing ${res.started.length} game(s)`, { description: 'Each game runs in the background.' });
-      errs.forEach(([gid, msg]) => toast.error(`${games.find((g) => g.id === gid)?.title || gid}: ${msg}`));
-      await loadGames();
+      await fn();
+      await loadStages();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Could not start analysis');
+      toast.error(err instanceof Error ? err.message : 'That did not work');
     } finally {
       setBusy(false);
     }
   };
+
+  const analyse = (rows: LibraryClip[]) =>
+    run(async () => {
+      const res = await analyzeClips(rows.map((c) => c.ref));
+      if (res.started.length) toast.success(`Analysing ${res.started.length} game(s)`, { description: 'Each game runs in the background.' });
+      Object.entries(res.errors).forEach(([gid, msg]) => {
+        const c = rows.find((r) => r.game_id === gid);
+        toast.error(`${c ? c.game_title || pairName(c) : gid}: ${msg}`);
+      });
+    });
+
+  const createJobs = (rows: LibraryClip[]) =>
+    run(async () => {
+      await createAnnotationJobs({ clips: rows.map((c) => c.ref) }, ANNOTATION_DEFAULTS);
+      toast.success(`${rows.length} annotation job(s) are preparing frames`);
+    });
 
   const handleExport = async () => {
     if (!options) return;
@@ -204,10 +205,13 @@ export default function DataPrepPage() {
         <div>
           <h3>Data prep</h3>
           <p className="muted">
-            Pick recordings and trimmed segments, analyse them, and export raw and overlay clips, frames and pre-labels
-            for Roboflow.
+            Every recorded and uploaded clip with how far it has got: calibrated, analysed, boxes and swings labelled. Fix
+            a gap from its cell, then tick the clips and export.
           </p>
         </div>
+        <Link href="/dev/games/upload" className="btn btn-ghost">
+          Upload recordings
+        </Link>
       </div>
 
       {loading ? (
@@ -217,84 +221,161 @@ export default function DataPrepPage() {
           <i></i>
         </div>
       ) : (
-        <div className="dp-layout">
+        <div className="dp-layout dp-layout-table">
           <section className="panel dp-library" aria-labelledby="lib-h">
             <div className="section-heading">
               <h3 id="lib-h">Recordings</h3>
+              <span className="muted dp-ready-count">
+                {stages?.ready ?? 0} of {clips.length} clip{clips.length === 1 ? '' : 's'} ready to export
+              </span>
+            </div>
+            <div className="dp-filters">
+              <label className="input-shell dp-search">
+                <span className="sr-only">Search clips</span>
+                <input type="search" placeholder="Search players, title, clip or game id" value={query} onChange={(e) => setQuery(e.target.value)} />
+              </label>
+              <label className="dp-check">
+                <input type="checkbox" checked={segmentsOnly} onChange={(e) => setSegmentsOnly(e.target.checked)} />
+                Trimmed segments only
+              </label>
+              <label className="dp-check">
+                <input type="checkbox" checked={readyOnly} onChange={(e) => setReadyOnly(e.target.checked)} />
+                Ready to export only
+              </label>
+              <button
+                type="button"
+                className="btn btn-ghost dp-small"
+                disabled={readyVisible.length === 0}
+                onClick={() => toggle(readyVisible.map((c) => c.key), true)}
+              >
+                Select all ready ({readyVisible.length})
+              </button>
               {selected.size > 0 && (
                 <button type="button" className="btn btn-ghost dp-small" onClick={() => setSelected(new Set())}>
                   Clear selection
                 </button>
               )}
             </div>
-            <div className="dp-filters">
-              <label className="input-shell dp-search">
-                <span className="sr-only">Search games</span>
-                <input type="search" placeholder="Search players, title or game id" value={query} onChange={(e) => setQuery(e.target.value)} />
-              </label>
-              <label className="dp-check">
-                <input type="checkbox" checked={segmentsOnly} onChange={(e) => setSegmentsOnly(e.target.checked)} />
-                Trimmed segments only
-              </label>
-            </div>
 
-            {library.length === 0 ? (
+            {visible.length === 0 ? (
               <p className="muted list-empty">
-                {games.length ? 'Nothing matches the filter.' : 'No recorded games yet. Finished games with a recording show up here.'}
+                {clips.length
+                  ? 'Nothing matches the filter.'
+                  : 'No recordings yet. Finished games with a recording, and uploaded videos, show up here.'}
               </p>
             ) : (
-              library.map(({ game, clips }) => {
-                const keys = clips.map((c) => c.key);
-                const n = keys.filter((k) => selected.has(k)).length;
-                return (
-                  <div key={game.id} className="dp-game">
-                    <div className="dp-game-head">
-                      <label className="dp-check">
-                        <input
-                          type="checkbox"
-                          checked={n === keys.length}
-                          ref={(el) => {
-                            if (el) el.indeterminate = n > 0 && n < keys.length;
-                          }}
-                          onChange={(e) => toggle(keys, e.target.checked)}
-                          aria-label={`Select all clips of ${pairName(game)}`}
-                        />
-                        <span>
-                          <b>{game.title || pairName(game)}</b>
-                          <span className="muted">
-                            {game.title ? `${pairName(game)} · ` : ''}
-                            {formatWhen(game.started_at || game.scheduled_at)} · {game.court_mode}
-                            {game.dev_mode ? ' · dev' : ''}
-                          </span>
-                        </span>
-                      </label>
-                      {game.analysis_status === 'running' && <span className="status-chip analysis-running">Analysing…</span>}
-                      <Link href={`/dev/games/${game.id}`} className="btn btn-ghost dp-small">
-                        Trim
-                      </Link>
-                    </div>
-                    <ul className="dp-clips">
-                      {clips.map((c) => (
-                        <li key={c.key}>
-                          <label className="dp-check">
-                            <input type="checkbox" checked={selected.has(c.key)} onChange={(e) => toggle([c.key], e.target.checked)} />
-                            <span className="dp-clip-label">{c.label}</span>
-                          </label>
-                          <span className="dp-clip-meta">{c.duration === null ? 'Full' : fmtDur(c.duration)}</span>
-                          <span className="dp-tags">
-                            <span className={`status-chip ${c.analysed ? 'analysis-done' : c.failed ? 'analysis-failed' : 'analysis-none'}`}>
-                              {c.analysed ? 'Analysed' : c.failed ? 'Failed' : 'Not analysed'}
-                            </span>
-                            <span className="status-chip analysis-none" title="Which overlay the export will include">
-                              {c.overlay === 'analysis' ? 'Overlay: pipeline' : c.overlay === 'live' ? 'Overlay: live' : 'No overlay'}
-                            </span>
-                          </span>
-                        </li>
+              <div className="pa-table-wrap">
+                <table className="ann-table cl-table dp-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">
+                        <span className="sr-only">Select</span>
+                      </th>
+                      <th scope="col">Clip</th>
+                      <th scope="col">Source</th>
+                      {COLUMNS.map((c) => (
+                        <th scope="col" key={c.key}>
+                          {c.label}
+                        </th>
                       ))}
-                    </ul>
-                  </div>
-                );
-              })
+                      <th scope="col">Ready</th>
+                    </tr>
+                  </thead>
+                  {groups.map(({ gameId, rows }) => {
+                    const g = rows[0];
+                    const keys = rows.map((r) => r.key);
+                    const n = keys.filter((k) => selected.has(k)).length;
+                    return (
+                      <tbody key={gameId}>
+                        <tr className="dp-game-row">
+                          <td>
+                            <input
+                              type="checkbox"
+                              checked={n === keys.length}
+                              ref={(el) => {
+                                if (el) el.indeterminate = n > 0 && n < keys.length;
+                              }}
+                              onChange={(e) => toggle(keys, e.target.checked)}
+                              aria-label={`Select all clips of ${g.game_title || pairName(g)}`}
+                            />
+                          </td>
+                          <th scope="rowgroup" colSpan={COLUMNS.length + 3}>
+                            <div className="dp-game-head">
+                              <span>
+                                <b>{g.game_title || pairName(g)}</b>
+                                <span className="muted">
+                                  {g.game_title ? `${pairName(g)} · ` : ''}
+                                  {g.started_at ? formatWhen(g.started_at) : 'no date'} · {g.court_mode}
+                                  {g.dev_mode ? ' · dev' : ''}
+                                </span>
+                              </span>
+                              <Link href={`/dev/games/${gameId}`} className="btn btn-ghost dp-small">
+                                Trim and open
+                              </Link>
+                            </div>
+                          </th>
+                        </tr>
+                        {rows.map((c) => (
+                          <tr key={c.key} className={selected.has(c.key) ? 'sel' : undefined}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                checked={selected.has(c.key)}
+                                onChange={(e) => toggle([c.key], e.target.checked)}
+                                aria-label={`Select ${c.label}`}
+                              />
+                            </td>
+                            <th scope="row">
+                              <span className="cl-clip">
+                                <b>{c.label}</b>
+                                <span className="muted">
+                                  {c.kind === 'segment'
+                                    ? `${fmtClock(c.start_s)}–${fmtClock(c.end_s ?? c.start_s)}`
+                                    : c.segments_on_end
+                                    ? `${c.segments_on_end} segment${c.segments_on_end === 1 ? '' : 's'} trimmed`
+                                    : 'Not trimmed'}
+                                </span>
+                              </span>
+                            </th>
+                            <td>
+                              <div className="cl-cell">
+                                <span className={`status-chip ${c.uploaded ? 'analysis-none' : 'status-completed'}`}>
+                                  {c.uploaded ? 'Upload' : 'Live'}
+                                </span>
+                                <span className="muted cl-detail">
+                                  {c.kind === 'segment' ? 'Segment' : 'Full'}
+                                  {c.duration_s != null ? ` · ${fmtDur(c.duration_s)}` : ''}
+                                </span>
+                                {c.kind === 'full' && (
+                                  <Link href={`/dev/games/${c.game_id}`} className="btn btn-ghost dp-small">
+                                    Trim
+                                  </Link>
+                                )}
+                              </div>
+                            </td>
+                            {COLUMNS.map((col) => (
+                              <StageCell
+                                key={col.key}
+                                step={c.steps[col.key]}
+                                name={col.key}
+                                clip={c}
+                                busy={busy}
+                                onAnalyse={() => analyse([c])}
+                                onCreateJob={() => createJobs([c])}
+                              />
+                            ))}
+                            <td>
+                              <span className={`status-chip ${c.ready ? 'analysis-done' : 'analysis-none'}`}>
+                                {c.ready ? 'Ready' : `${doneCount(c)} of ${COLUMNS.length}`}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    );
+                  })}
+                </table>
+              </div>
             )}
           </section>
 
@@ -306,12 +387,21 @@ export default function DataPrepPage() {
               <p className="muted">
                 {selected.size
                   ? `${segSeconds ? fmtDur(segSeconds) + ' of segments' : 'No segments'}${fullCount ? ` + ${fullCount} full recording${fullCount === 1 ? '' : 's'}` : ''}.`
-                  : 'Tick clips in the list. Trim new segments on a game page.'}
+                  : 'Tick clips in the table. Trim new segments on a game page.'}
               </p>
-              <button type="button" className="btn btn-ghost" disabled={busy || !selected.size} onClick={handleAnalyse}>
+              {chosenNotReady > 0 && (
+                <p className="dp-note">
+                  {chosenNotReady} selected clip{chosenNotReady === 1 ? ' is' : 's are'} not ready. They still export, with
+                  what they have.
+                </p>
+              )}
+              <button type="button" className="btn btn-ghost" disabled={busy || !selected.size} onClick={() => analyse(chosen)}>
                 Analyse selected
               </button>
-              <p className="muted dp-note">Analysis adds the pipeline overlay, tracks and line calls to the export. Not required for labelling.</p>
+              <button type="button" className="btn btn-ghost" disabled={busy || chosenNoJob.length === 0} onClick={() => createJobs(chosenNoJob)}>
+                Create {chosenNoJob.length || ''} annotation job{chosenNoJob.length === 1 ? '' : 's'}
+              </button>
+              <p className="muted dp-note">Analysis adds tracks, pose and the overlay. Annotation jobs extract frames for box and swing labels.</p>
             </section>
 
             {options && (

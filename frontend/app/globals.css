@@ -1907,3 +1907,50 @@ body { background: var(--paper); }
   .dp-clips li { grid-template-columns: minmax(0, 1fr) auto; }
   .dp-tags { grid-column: 1 / -1; padding-left: 26px; flex-wrap: wrap; }
 }
+
+/* ------------------------------------------------------------------ Annotation */
+.ann-jobs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.ann-jobs li { display: flex; flex-direction: column; gap: 6px; padding: 14px 0; box-shadow: inset 0 -1px 0 var(--border); font-size: 12px; }
+.ann-jobs li:last-child { box-shadow: none; }
+.ann-bar { height: 6px; border-radius: 3px; background: var(--paper); overflow: hidden; }
+.ann-bar i { display: block; height: 100%; background: var(--primary); transition: width .3s; }
+.ann-option-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.ann-option-row .field input, .dp-options .field input[type="file"] { flex: 1; min-width: 0; border: 0; background: transparent; font: inherit; font-size: 14px; color: var(--text); outline: none; }
+.ann-select { flex: 1; min-width: 0; border: 0; background: transparent; font: inherit; font-size: 14px; color: var(--text); outline: none; }
+
+.ann-shell { display: flex; flex-direction: column; gap: 12px; height: calc(100vh - 48px); min-height: 560px; }
+.ann-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ann-head > b { font: 600 18px 'Oswald'; text-transform: uppercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40ch; }
+.ann-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; padding: 3px; background: var(--white); }
+.ann-tabs button { border: 0; background: none; padding: 6px 14px; border-radius: 999px; font: 600 12px 'DM Sans'; color: var(--muted); cursor: pointer; }
+.ann-tabs button.on { background: var(--primary); color: var(--surface); }
+.ann-save { margin-left: auto; font-size: 12px; color: var(--muted); }
+.ann-main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; }
+.ann-stage { display: flex; flex-direction: column; gap: 10px; min-width: 0; overflow: auto; }
+.ann-canvas { width: 100%; height: auto; display: block; background: #000; border-radius: 10px; cursor: crosshair; }
+.ann-nav { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ann-nav input[type="range"] { flex: 1 1 200px; accent-color: var(--primary); }
+.ann-mono { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); font-variant-numeric: tabular-nums; margin: 0; }
+.ann-side { background: var(--white); border: 1px solid var(--border); border-radius: 16px; padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.ann-side h4 { margin: 8px 0 6px; font: 600 11px 'DM Sans'; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.ann-loupe { width: 100%; aspect-ratio: 1; image-rendering: pixelated; background: #000; border-radius: 10px; }
+.ann-cursor { min-height: 18px; }
+.ann-ids { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.ann-ids button { border: 2px solid transparent; border-radius: 8px; padding: 7px 0; font: 700 12px 'DM Sans'; color: var(--primary-deep); cursor: pointer; }
+.ann-ids button.on { border-color: var(--primary-deep); box-shadow: 0 0 0 2px var(--white) inset; }
+.ann-keys { font-size: 12px; color: var(--muted); margin: 6px 0; line-height: 1.55; }
+.ann-keys kbd { font: 11px ui-monospace, monospace; background: var(--paper); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; color: var(--text); }
+.ann-role { display: flex; gap: 14px; font-size: 13px; }
+.ann-role label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+.ann-role input { accent-color: var(--primary); }
+.ann-mini { display: block; width: 100%; max-width: 140px; margin: 6px auto; border-radius: 6px; }
+.ann-table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.ann-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px; border-bottom: 1px solid var(--border); }
+.ann-table td { padding: 4px; border-bottom: 1px solid var(--paper); cursor: pointer; }
+.ann-table tr.sel td { background: var(--surface); }
+.ann-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+
+@media (max-width: 1100px) {
+  .ann-main { grid-template-columns: 1fr; }
+  .ann-shell { height: auto; }
+}

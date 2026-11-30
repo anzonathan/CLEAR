@@ -693,3 +693,196 @@ export async function saveStreamSettings(data: Partial<StreamSettings>) {
 export async function getLiveStreams() {
   return request<{ cameras: LiveStreamStat[] }>('/api/dev/stream-settings/live/');
 }
+
+// Annotation: ground-truth player boxes (MOT) and court homography points on clip frames.
+export type Bbox = [number, number, number, number];
+
+export interface AnnotationBox {
+  id: number;
+  bbox: Bbox;
+}
+
+export interface AnnotationFrameLabel {
+  boxes: AnnotationBox[];
+  done: boolean;
+  by?: string;
+}
+
+export interface ErrorSummary {
+  mean_cm: number;
+  max_cm: number;
+  n: number;
+}
+
+export interface AnnotationCalibration {
+  ok?: boolean;
+  message?: string;
+  anchors_px?: Record<string, [number, number]>;
+  checks_px?: Record<string, [number, number]>;
+  H_img_to_court?: number[][];
+  H_court_to_img?: number[][];
+  num_anchors?: number;
+  residual_cm?: Record<string, number>;
+  residual_summary?: ErrorSummary | null;
+  leave_one_out_cm?: Record<string, number>;
+  leave_one_out_summary?: ErrorSummary | null;
+  check_cm?: Record<string, number>;
+  check_summary?: ErrorSummary | null;
+  seeded_from?: string;
+}
+
+export interface AnnotationProbe {
+  frame: number;
+  u: number;
+  v: number;
+  x_m: number;
+  y_m: number;
+  label?: string;
+}
+
+export interface AnnotationOptions {
+  step: number;
+  max_frames: number;
+  prelabel: boolean;
+}
+
+export interface AnnotationJobSummary {
+  id: string;
+  name: string;
+  created_by: string | null;
+  source: {
+    kind: 'clip' | 'upload';
+    label?: string;
+    file_name?: string;
+    export_id?: string;
+    export_name?: string;
+    game_id?: string;
+    end?: GameEnd;
+    segment_id?: string | null;
+  };
+  status: 'queued' | 'running' | 'ready' | 'failed';
+  progress: string;
+  error: string;
+  fps: number;
+  width: number;
+  height: number;
+  start_frame: number;
+  end_frame: number | null;
+  step: number;
+  prelabel: boolean;
+  frame_count: number;
+  done_count: number;
+  box_count: number;
+  calibration_summary: {
+    fit_points: number;
+    leave_one_out: ErrorSummary | null;
+    check: ErrorSummary | null;
+  } | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AnnotationJob extends AnnotationJobSummary {
+  frames: number[];
+  prelabels: Record<string, { bbox: Bbox; conf: number }[]>;
+  labels: Record<string, AnnotationFrameLabel>;
+  calibration: AnnotationCalibration;
+  probes: AnnotationProbe[];
+  court: {
+    points: Record<string, [number, number]>;
+    lines: [string, [number, number], [number, number]][];
+  };
+}
+
+export async function getAnnotationJobs() {
+  return request<AnnotationJobSummary[]>('/api/dev/annotations/');
+}
+
+export async function getAnnotationJob(id: string) {
+  return request<AnnotationJob>(`/api/dev/annotations/${id}/`);
+}
+
+/** One job per clip, from a dataset export or from picked clips. */
+export async function createAnnotationJobs(source: { export_id: string } | { clips: ClipRef[] }, options: AnnotationOptions) {
+  return request<AnnotationJobSummary[]>('/api/dev/annotations/', {
+    method: 'POST',
+    body: JSON.stringify({ ...source, options }),
+  });
+}
+
+export async function deleteAnnotationJob(id: string) {
+  return request<void>(`/api/dev/annotations/${id}/`, { method: 'DELETE' });
+}
+
+export async function retryAnnotationJob(id: string) {
+  return request<void>(`/api/dev/annotations/${id}/retry/`, { method: 'POST' });
+}
+
+export async function saveAnnotationLabels(id: string, frames: Record<string, AnnotationFrameLabel>) {
+  return request<{ done: number; frames: number }>(`/api/dev/annotations/${id}/labels/`, {
+    method: 'POST',
+    body: JSON.stringify({ frames }),
+  });
+}
+
+export async function saveAnnotationCalibration(
+  id: string,
+  anchors_px: Record<string, [number, number]>,
+  checks_px: Record<string, [number, number]>,
+  frame: number
+) {
+  return request<AnnotationCalibration>(`/api/dev/annotations/${id}/calibration/`, {
+    method: 'POST',
+    body: JSON.stringify({ anchors_px, checks_px, frame }),
+  });
+}
+
+export async function saveAnnotationProbes(id: string, probes: AnnotationProbe[]) {
+  return request<AnnotationProbe[]>(`/api/dev/annotations/${id}/probes/`, { method: 'PUT', body: JSON.stringify(probes) });
+}
+
+export function annotationFrameUrl(id: string, frame: number) {
+  return `${API_URL}/api/dev/annotations/${id}/frames/${frame}/`;
+}
+
+export function annotationExportUrl(id: string, withFrames = false) {
+  return `${API_URL}/api/dev/annotations/${id}/export/${withFrames ? '?frames=1' : ''}`;
+}
+
+/**
+ * Upload a video in chunks (the proxy and Cloudflare cap one request at 100 MB), then
+ * queue a job for it. A chunk the server rejects with 409 is resumed from its offset.
+ */
+export async function uploadAnnotationVideo(
+  file: File,
+  job: { name?: string; start_s?: number; end_s?: number | null; options: AnnotationOptions },
+  onProgress?: (fraction: number) => void
+) {
+  const init = await request<{ upload_id: string; chunk_bytes: number }>('/api/dev/annotations/uploads/', {
+    method: 'POST',
+    body: JSON.stringify({ file_name: file.name, size: file.size }),
+  });
+  const url = `${API_URL}/api/dev/annotations/uploads/${init.upload_id}/`;
+  let offset = 0;
+  let retries = 0;
+  while (offset < file.size) {
+    const chunk = file.slice(offset, offset + init.chunk_bytes);
+    const res = await fetch(`${url}?offset=${offset}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-CSRFToken': await ensureCsrfToken() },
+      body: chunk,
+    }).catch(() => null);
+    if (res && res.ok) {
+      offset = (await res.json()).received;
+      retries = 0;
+      onProgress?.(offset / file.size);
+      continue;
+    }
+    const body = res ? await res.json().catch(() => ({})) : {};
+    const resume = res?.status === 409 ? /Expected offset (\d+)/.exec(body.error || '') : null;
+    if (resume) offset = Number(resume[1]);
+    else if (++retries > 3) throw new Error(body.error || 'Upload failed. Check your connection and try again.');
+  }
+  return request<AnnotationJobSummary>(`${url.replace(API_URL, '')}finish/`, { method: 'POST', body: JSON.stringify(job) });
+}

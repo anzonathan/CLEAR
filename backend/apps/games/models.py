@@ -178,3 +178,56 @@ class DatasetExport(models.Model):
 
     def __str__(self):
         return self.name or f'Export {self.id}'
+
+
+class AnnotationJob(models.Model):
+    """Ground-truth labelling of one clip: player boxes (MOT) and court homography points.
+
+    ``source`` says where the video came from: ``{kind: 'clip', game_id, end, segment_id,
+    export_id?}`` for a recording, or ``{kind: 'upload', file_name}`` for an uploaded file.
+    Frames are extracted in the background to <field data dir>/annotations/<id>/frames/
+    (see apps.games.annotations). Frame numbers are always source-video frame indices.
+    """
+
+    STATUS_CHOICES = [
+        ('queued', 'Queued'),
+        ('running', 'Preparing'),
+        ('ready', 'Ready'),
+        ('failed', 'Failed'),
+    ]
+
+    id = models.CharField(max_length=32, primary_key=True, default=generate_id)
+    name = models.CharField(max_length=160, blank=True)
+    created_by = models.ForeignKey(
+        'users.User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    source = models.JSONField(default=dict)
+    video_path = models.CharField(max_length=500)
+    start_frame = models.PositiveIntegerField(default=0)
+    end_frame = models.PositiveIntegerField(null=True, blank=True)
+    step = models.PositiveIntegerField(default=2)
+    prelabel = models.BooleanField(default=True)
+
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='queued')
+    progress = models.CharField(max_length=200, blank=True)
+    error = models.TextField(blank=True)
+    fps = models.FloatField(default=30.0)
+    width = models.PositiveIntegerField(default=0)
+    height = models.PositiveIntegerField(default=0)
+    frames = models.JSONField(default=list)       # extracted source frame indices
+    prelabels = models.JSONField(default=dict)    # {frame: [{bbox, conf}]} YOLO person suggestions
+
+    # {frame: {boxes: [{id, bbox}], done: bool, by: name}}; merged per frame so people can share a job
+    labels = models.JSONField(default=dict)
+    calibration = models.JSONField(default=dict)  # src.annotation.fit_calibration output
+    probes = models.JSONField(default=list)       # [{frame, u, v, x_m, y_m}]
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'annotation_jobs'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return self.name or f'Annotation {self.id}'

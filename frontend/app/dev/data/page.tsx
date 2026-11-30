@@ -411,6 +411,9 @@ export default function DataPrepPage() {
                             Download ZIP
                           </a>
                         )}
+                        <Link className="btn btn-ghost dp-small" href={`/dev/annotate?export=${e.id}`}>
+                          Annotate
+                        </Link>
                         {(e.status === 'done' || e.status === 'failed') && (
                           <button type="button" className="btn btn-ghost danger dp-small" onClick={() => handleDelete(e)}>
                             Delete

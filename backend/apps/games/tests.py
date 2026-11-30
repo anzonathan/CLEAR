@@ -600,3 +600,144 @@ class DatasetExportApiTests(TestCase):
         rows = self.client.get('/api/dev/datasets/').json()
         self.assertEqual(rows[0]['status'], 'failed')
         self.assertIn('restarted', rows[0]['error'])
+
+
+class AnnotationJobTests(TestCase):
+    """Annotation jobs: clip/export/upload sources, per-frame labels, homography fit, ZIP export."""
+
+    def setUp(self):
+        User = get_user_model()
+        self.dev = User.objects.create_user(email='dev2@example.com', password='x', name='Dev', role='developer')
+        self.player = User.objects.create_user(email='p@example.com', password='x', name='P')
+        a = User.objects.create_user(email='a2@example.com', password='x', name='A')
+        conn = Connection.objects.create(user_a=a, user_b=self.player)
+        self.game = Game.objects.create(
+            connection=conn, created_by=a, scheduled_at='2026-01-01T10:00Z', status='completed',
+            camera_a_id='camA', camera_b_id='camB', recording_id='rec1',
+            segments=[{'id': 's1', 'end': 'end_a', 'label': 'Rally 1', 'start_s': 0.5, 'end_s': 1.5}],
+        )
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name)
+        rec = self.data_dir / 'recordings' / 'rec1'
+        rec.mkdir(parents=True)
+        _write_mp4v(rec / 'camA_raw.mp4', frames=60)
+        self.manager = SimpleNamespace(
+            data_dir=str(self.data_dir),
+            registry=SimpleNamespace(calibration_path=lambda cid: self.data_dir / 'none.json'),
+            get_camera=lambda cid: None,
+        )
+        sync = lambda target, args, daemon: SimpleNamespace(start=lambda: target(*args))  # noqa: E731
+        patches = [
+            mock.patch('apps.games.services.get_field_manager', return_value=self.manager),
+            mock.patch('apps.games.annotations.threading.Thread', new=sync),
+            mock.patch('apps.games.annotations.close_old_connections'),
+            mock.patch('apps.games.annotations._prelabel', return_value={}),  # no YOLO in tests
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = APIClient()
+        self.client.force_authenticate(self.dev)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_players_cannot_use_annotations(self):
+        c = APIClient()
+        c.force_authenticate(self.player)
+        self.assertEqual(c.get('/api/dev/annotations/').status_code, 403)
+
+    def test_segment_job_labels_calibration_and_export(self):
+        clip = {'game_id': self.game.id, 'end': 'end_a', 'segment_id': 's1'}
+        resp = self.client.post('/api/dev/annotations/', {'clips': [clip], 'options': {'step': 5}}, format='json')
+        self.assertEqual(resp.status_code, 202, resp.content)
+        job_id = resp.json()[0]['id']
+        job = self.client.get(f'/api/dev/annotations/{job_id}/').json()
+        self.assertEqual(job['status'], 'ready', job['error'])
+        self.assertEqual(job['frames'], [15, 20, 25, 30, 35, 40])  # 0.5..1.5 s at 30 fps, every 5th
+        self.assertEqual(self.client.get(f'/api/dev/annotations/{job_id}/frames/15/').status_code, 200)
+        self.assertEqual(self.client.get(f'/api/dev/annotations/{job_id}/frames/16/').status_code, 404)
+
+        frames = {
+            '15': {'done': True, 'boxes': [{'id': 1, 'bbox': [10, 20, 60, 120]}, {'id': 2, 'bbox': [200, 5, 230, 60]}]},
+            '20': {'done': False, 'boxes': [{'id': 1, 'bbox': [12, 20, 62, 120]}]},
+            '99': {'done': True, 'boxes': [{'id': 1, 'bbox': [0, 0, 5, 5]}]},  # not a job frame: ignored
+            '25': {'done': True, 'boxes': [{'id': 9, 'bbox': [0, 0, 50, 50]}, {'id': 1, 'bbox': [0, 0, 1, 1]}]},
+        }
+        resp = self.client.post(f'/api/dev/annotations/{job_id}/labels/', {'frames': frames}, format='json')
+        self.assertEqual(resp.json(), {'done': 2, 'frames': 6})
+
+        # A synthetic camera: court metres -> pixels by a known homography.
+        from src.calibration.court_geometry import ANCHOR_COORDS_M
+        import cv2
+
+        H = np.array([[20.0, 4.0, 50.0], [0.5, 6.0, 10.0], [0.0, 0.01, 1.0]])
+        def px(name):
+            return cv2.perspectiveTransform(np.array([[ANCHOR_COORDS_M[name]]], dtype=np.float64), H)[0, 0].tolist()
+        fit = ['far_left_doubles', 'far_right_doubles', 'near_right_doubles', 'near_left_doubles', 'net_center']
+        body = {'anchors_px': {n: px(n) for n in fit}, 'checks_px': {'near_service_center': px('near_service_center')}}
+        cal = self.client.post(f'/api/dev/annotations/{job_id}/calibration/', body, format='json').json()
+        self.assertTrue(cal['ok'], cal)
+        self.assertLess(cal['check_summary']['mean_cm'], 1.0)
+        self.assertEqual(cal['leave_one_out_summary']['n'], 5)
+
+        resp = self.client.get(f'/api/dev/annotations/{job_id}/export/')
+        self.assertEqual(resp.status_code, 200)
+        z = zipfile.ZipFile(io.BytesIO(b''.join(resp.streaming_content)))
+        gt = z.read('gt.txt').decode().splitlines()
+        self.assertEqual(gt, ['16,1,10.0,20.0,50.0,100.0,1,1,1', '16,2,200.0,5.0,30.0,55.0,1,1,1'])  # frame 25 had no valid box
+        self.assertNotIn('frames/000015.jpg', z.namelist())
+
+        listing = self.client.get('/api/dev/annotations/').json()
+        self.assertEqual(listing[0]['done_count'], 2)
+        self.assertEqual(listing[0]['box_count'], 2)
+        self.assertNotIn('labels', listing[0])
+
+    def test_job_per_clip_from_export(self):
+        from .models import DatasetExport
+
+        export = DatasetExport.objects.create(name='batch', created_by=self.dev, clips=[
+            {'game_id': self.game.id, 'end': 'end_a', 'segment_id': None},
+            {'game_id': self.game.id, 'end': 'end_a', 'segment_id': 's1'},
+        ])
+        resp = self.client.post('/api/dev/annotations/', {'export_id': export.id, 'options': {'step': 10}}, format='json')
+        self.assertEqual(resp.status_code, 202, resp.content)
+        jobs = resp.json()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual({j['source']['export_id'] for j in jobs}, {export.id})
+        self.assertEqual(sorted(j['start_frame'] for j in jobs), [0, 15])
+
+    def test_chunked_upload(self):
+        src = self.data_dir / 'recordings' / 'rec1' / 'camA_raw.mp4'
+        data = src.read_bytes()
+        resp = self.client.post('/api/dev/annotations/uploads/', {'file_name': 'clip.mov', 'size': len(data)}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        uid = resp.json()['upload_id']
+        half = len(data) // 2
+        url = f'/api/dev/annotations/uploads/{uid}/'
+        r = self.client.put(url + '?offset=0', data[:half], content_type='application/octet-stream')
+        self.assertEqual(r.json()['received'], half)
+        r = self.client.put(url + '?offset=0', data[half:], content_type='application/octet-stream')
+        self.assertEqual(r.status_code, 409)  # wrong offset is refused, not appended
+        early = self.client.post(url + 'finish/', {}, format='json')
+        self.assertEqual(early.status_code, 409)
+        r = self.client.put(url + f'?offset={half}', data[half:], content_type='application/octet-stream')
+        self.assertEqual(r.json()['received'], len(data))
+        r = self.client.post(url + 'finish/', {'name': 'Night', 'start_s': 1.0, 'options': {'step': 3}}, format='json')
+        self.assertEqual(r.status_code, 202, r.content)
+        job = self.client.get(f'/api/dev/annotations/{r.json()["id"]}/').json()
+        self.assertEqual(job['status'], 'ready', job['error'])
+        self.assertEqual(job['frames'][0], 30)
+        self.assertEqual(job['source']['kind'], 'upload')
+
+        other = get_user_model().objects.create_user(email='d3@example.com', password='x', name='D3', role='developer')
+        c = APIClient()
+        c.force_authenticate(other)
+        self.assertEqual(c.post(url + 'finish/', {}, format='json').status_code, 404)  # uploads are per user
+
+        self.assertEqual(self.client.delete(f'/api/dev/annotations/{job["id"]}/').status_code, 204)
+        self.assertFalse((self.data_dir / 'annotations' / 'uploads' / f'{uid}.mov').exists())  # upload removed with its job
+
+    def test_bad_upload_type(self):
+        resp = self.client.post('/api/dev/annotations/uploads/', {'file_name': 'x.exe', 'size': 10}, format='json')
+        self.assertEqual(resp.status_code, 400)

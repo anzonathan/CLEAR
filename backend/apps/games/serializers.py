@@ -4,7 +4,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from . import services
-from .models import DatasetExport, Game
+from .models import AnnotationJob, DatasetExport, Game
 
 
 def _user_brief(user):
@@ -192,3 +192,62 @@ class DatasetExportSerializer(serializers.ModelSerializer):
 
     def get_created_by(self, obj):
         return obj.created_by.name if obj.created_by else None
+
+
+class AnnotationJobListSerializer(serializers.ModelSerializer):
+    """Job summary for the list page (no labels or suggestions)."""
+
+    created_by = serializers.SerializerMethodField()
+    frame_count = serializers.SerializerMethodField()
+    done_count = serializers.SerializerMethodField()
+    box_count = serializers.SerializerMethodField()
+    calibration_summary = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AnnotationJob
+        fields = [
+            'id', 'name', 'created_by', 'source', 'status', 'progress', 'error', 'fps', 'width', 'height',
+            'start_frame', 'end_frame', 'step', 'prelabel', 'frame_count', 'done_count', 'box_count',
+            'calibration_summary', 'created_at', 'updated_at',
+        ]
+
+    def get_created_by(self, obj):
+        return obj.created_by.name if obj.created_by else None
+
+    def get_frame_count(self, obj):
+        return len(obj.frames or [])
+
+    def get_done_count(self, obj):
+        return sum(1 for v in (obj.labels or {}).values() if v.get('done'))
+
+    def get_box_count(self, obj):
+        return sum(len(v.get('boxes') or []) for v in (obj.labels or {}).values() if v.get('done'))
+
+    def get_calibration_summary(self, obj):
+        c = obj.calibration or {}
+        if not c.get('ok'):
+            return None
+        return {
+            'fit_points': c.get('num_anchors'),
+            'leave_one_out': c.get('leave_one_out_summary'),
+            'check': c.get('check_summary'),
+        }
+
+
+class AnnotationJobSerializer(AnnotationJobListSerializer):
+    """Everything the annotator needs."""
+
+    court = serializers.SerializerMethodField()
+
+    class Meta(AnnotationJobListSerializer.Meta):
+        fields = AnnotationJobListSerializer.Meta.fields + [
+            'frames', 'prelabels', 'labels', 'calibration', 'probes', 'court',
+        ]
+
+    def get_court(self, obj):
+        from src.calibration.court_geometry import ANCHOR_COORDS_M, COURT_LINES_M
+
+        return {
+            'points': ANCHOR_COORDS_M,
+            'lines': [[n, a, b] for n, a, b, _ in COURT_LINES_M],
+        }

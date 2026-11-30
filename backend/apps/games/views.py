@@ -1,5 +1,6 @@
 """Game views: players schedule and film games; developers watch and analyse them."""
 
+import re
 from django.db.models import Q
 from django.http import FileResponse, Http404, HttpResponse
 from django.utils import timezone
@@ -13,11 +14,13 @@ from apps.users.permissions import IsAdminOrDeveloper
 
 from apps.field.views import get_field_manager
 
-from . import datasets, media, services
+from . import annotations, datasets, media, services
 from rest_framework.views import APIView
 
-from .models import DatasetExport, Game, StreamSettings
+from .models import AnnotationJob, DatasetExport, Game, StreamSettings
 from .serializers import (
+    AnnotationJobListSerializer,
+    AnnotationJobSerializer,
     DatasetExportSerializer,
     DevGameSerializer,
     GameCreateSerializer,
@@ -343,6 +346,130 @@ class DatasetExportViewSet(viewsets.ModelViewSet):
         except services.GameError as exc:
             return _error(exc)
         return Response(res, status=status.HTTP_202_ACCEPTED)
+
+
+class AnnotationJobViewSet(viewsets.ModelViewSet):
+    """Ground-truth annotation: player boxes and court points on frames of a clip or uploaded video."""
+
+    permission_classes = [IsAuthenticated, IsAdminOrDeveloper]
+    http_method_names = ['get', 'post', 'put', 'delete']
+    queryset = AnnotationJob.objects.select_related('created_by')
+
+    def get_serializer_class(self):
+        return AnnotationJobListSerializer if self.action == 'list' else AnnotationJobSerializer
+
+    def list(self, request, *args, **kwargs):
+        annotations.reap_orphans()
+        return super().list(request, *args, **kwargs)
+
+    def create(self, request, *args, **kwargs):
+        """``{export_id, options}`` or ``{clips: [...], options}`` -> one queued job per clip."""
+        body = request.data if isinstance(request.data, dict) else {}
+        try:
+            if body.get('export_id'):
+                jobs = annotations.create_from_export(request.user, str(body['export_id']), body.get('options'))
+            else:
+                jobs = annotations.create_from_clips(request.user, body.get('clips'), body.get('options'))
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(AnnotationJobListSerializer(jobs, many=True).data, status=status.HTTP_202_ACCEPTED)
+
+    def update(self, request, *args, **kwargs):
+        return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def destroy(self, request, *args, **kwargs):
+        try:
+            annotations.delete_job(self.get_object())
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=['post'])
+    def retry(self, request, pk=None):
+        try:
+            annotations.retry(self.get_object())
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=True, methods=['get'], url_path=r'frames/(?P<idx>\d+)')
+    def frame(self, request, pk=None, idx=None):
+        job = self.get_object()
+        try:
+            path = annotations.frame_path(job, idx)
+        except services.GameError as exc:
+            return _error(exc)
+        if not path.exists():
+            raise Http404
+        resp = FileResponse(open(path, 'rb'), content_type='image/jpeg')
+        resp['Cache-Control'] = 'private, max-age=86400'
+        return resp
+
+    @action(detail=True, methods=['post'])
+    def labels(self, request, pk=None):
+        """``{frames: {frame: {boxes: [{id, bbox}], done}}}``: replace those frames."""
+        body = request.data if isinstance(request.data, dict) else {}
+        job = self.get_object()
+        try:
+            return Response(annotations.merge_labels(job.id, body.get('frames'), request.user))
+        except services.GameError as exc:
+            return _error(exc)
+
+    @action(detail=True, methods=['post'])
+    def calibration(self, request, pk=None):
+        """``{anchors_px: {name: [u, v]}, checks_px: {...}, frame}`` -> fitted homography and errors."""
+        return Response(annotations.save_calibration(self.get_object(), request.data))
+
+    @action(detail=True, methods=['put'])
+    def probes(self, request, pk=None):
+        try:
+            return Response(annotations.save_probes(self.get_object(), request.data))
+        except services.GameError as exc:
+            return _error(exc)
+
+    @action(detail=True, methods=['get'])
+    def export(self, request, pk=None):
+        """ZIP with gt.txt (MOT), labels, calibration and probes; ``?frames=1`` adds the JPGs."""
+        job = self.get_object()
+        try:
+            path = annotations.build_zip(job, with_frames=request.query_params.get('frames') == '1')
+        except services.GameError as exc:
+            return _error(exc)
+        fh = open(path, 'rb')
+        path.unlink()  # the open handle keeps the data until the response is sent
+        safe = re.sub(r'[^A-Za-z0-9_-]+', '-', job.name).strip('-')[:60] or job.id
+        return FileResponse(fh, as_attachment=True, filename=f'annotations-{safe}.zip', content_type='application/zip')
+
+    @action(detail=False, methods=['post'], url_path='uploads')
+    def upload_init(self, request):
+        """``{file_name, size}`` -> ``{upload_id, chunk_bytes}``. Then PUT chunks, then finish."""
+        body = request.data if isinstance(request.data, dict) else {}
+        try:
+            return Response(annotations.init_upload(request.user, body.get('file_name'), body.get('size')))
+        except services.GameError as exc:
+            return _error(exc)
+
+    @action(detail=False, methods=['put'], url_path=r'uploads/(?P<upload_id>[A-Za-z0-9_-]+)')
+    def upload_chunk(self, request, upload_id=None):
+        """Raw bytes of one chunk; ``?offset=`` is where it starts in the file."""
+        try:
+            res = annotations.append_chunk(
+                request.user, upload_id, request.query_params.get('offset'),
+                request._request, request.headers.get('Content-Length'),
+            )
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(res)
+
+    @action(detail=False, methods=['post'], url_path=r'uploads/(?P<upload_id>[A-Za-z0-9_-]+)/finish')
+    def upload_finish(self, request, upload_id=None):
+        """``{name?, start_s?, end_s?, options}`` -> queued job for the uploaded video."""
+        body = request.data if isinstance(request.data, dict) else {}
+        try:
+            job = annotations.finish_upload(request.user, upload_id, body)
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(AnnotationJobListSerializer(job).data, status=status.HTTP_202_ACCEPTED)
 
 
 class StreamSettingsView(APIView):

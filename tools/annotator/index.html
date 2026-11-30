@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLEAR Annotator</title>
+<style>
+  :root {
+    --bg: #15171a; --panel: #1e2125; --line: #30353b; --text: #e6e8ea; --muted: #9aa1a9;
+    --accent: #e3a33b; --p1: #3b9be3; --p2: #e3683b; --p3: #6cc070; --p4: #c06cc0;
+    --ok: #6cc070; --bad: #e35b5b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, system-ui, sans-serif; }
+  header { display: flex; gap: 16px; align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 14px; margin: 0; font-weight: 600; }
+  .tabs button { background: none; border: 1px solid var(--line); color: var(--muted); padding: 5px 12px; cursor: pointer; font: inherit; }
+  .tabs button:first-child { border-radius: 4px 0 0 4px; }
+  .tabs button:last-child { border-radius: 0 4px 4px 0; }
+  .tabs button.on { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
+  #status { margin-left: auto; color: var(--muted); }
+  main { display: grid; grid-template-columns: 1fr 320px; height: calc(100vh - 47px); }
+  #stage { position: relative; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  canvas#view { width: 100%; height: auto; background: #000; cursor: crosshair; display: block; }
+  .nav { display: flex; gap: 8px; align-items: center; }
+  .nav input[type=range] { flex: 1; }
+  aside { border-left: 1px solid var(--line); background: var(--panel); overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 14px; }
+  aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 6px; }
+  canvas#loupe { width: 100%; aspect-ratio: 1; background: #000; border: 1px solid var(--line); image-rendering: pixelated; }
+  .readout { font-family: ui-monospace, monospace; font-size: 12px; color: var(--muted); }
+  .ids { display: flex; gap: 6px; }
+  .ids button { flex: 1; padding: 6px; border: 2px solid transparent; border-radius: 4px; color: #111; font-weight: 700; cursor: pointer; }
+  .ids button.on { border-color: var(--text); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  td, th { padding: 3px 4px; border-bottom: 1px solid var(--line); text-align: left; }
+  th { color: var(--muted); font-weight: 500; }
+  .anchor { cursor: pointer; }
+  .anchor.sel { background: #33291a; }
+  .anchor .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--line); }
+  .anchor.fit .dot { background: var(--accent); }
+  .anchor.check .dot { background: var(--p1); }
+  .keys { color: var(--muted); font-size: 12px; }
+  .keys kbd { background: var(--bg); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font-family: ui-monospace, monospace; }
+  .role { display: flex; gap: 6px; }
+  .role label { display: flex; gap: 4px; align-items: center; cursor: pointer; }
+  .pill { display: inline-block; padding: 1px 6px; border-radius: 9px; font-size: 11px; }
+  .pill.done { background: #234a26; color: var(--ok); }
+  .pill.todo { background: #3a2b2b; color: var(--muted); }
+  button.small { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px; cursor: pointer; font: inherit; }
+  .hidden { display: none !important; }
+  .warn { color: var(--bad); }
+  svg#mini { width: 100%; max-width: 160px; display: block; margin: 0 auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CLEAR Annotator · <span id="clip"></span></h1>
+  <div class="tabs">
+    <button data-mode="players" class="on">Players</button><button data-mode="calib">Homography</button><button data-mode="probe">Probe points</button>
+  </div>
+  <span id="status">Loading…</span>
+</header>
+<main>
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <div class="nav">
+      <button class="small" id="prev">◀</button>
+      <input type="range" id="slider" min="0" value="0">
+      <button class="small" id="next">▶</button>
+      <span id="frameinfo" class="readout"></span>
+    </div>
+  </div>
+  <aside>
+    <section>
+      <canvas id="loupe" width="240" height="240"></canvas>
+      <div class="readout" id="cursor">—</div>
+    </section>
+
+    <section data-panel="players">
+      <h2>Active player ID</h2>
+      <div class="ids">
+        <button data-id="1" style="background:var(--p1)" class="on">1 Near</button>
+        <button data-id="2" style="background:var(--p2)">2 Far</button>
+        <button data-id="3" style="background:var(--p3)">3</button>
+        <button data-id="4" style="background:var(--p4)">4</button>
+      </div>
+      <p class="keys">
+        <kbd>1</kbd>–<kbd>4</kbd> pick ID · <b>click a grey suggestion</b> to take it ·
+        <b>drag</b> to draw a box · <kbd>Del</kbd> remove selected box ·
+        <kbd>Space</kbd> mark done and go to next · <kbd>←</kbd>/<kbd>→</kbd> move ·
+        <kbd>Shift</kbd>+arrow jumps 10 · <kbd>C</kbd> carry boxes from the previous frame ·
+        <kbd>U</kbd> mark not done · <kbd>H</kbd> hide suggestions
+      </p>
+      <p class="keys">A new frame with no boxes is pre-filled from the last frame, matched to suggestions. Check every box before pressing Space. A player out of view gets no box.</p>
+      <h2>Progress</h2>
+      <div id="progress" class="readout"></div>
+    </section>
+
+    <section data-panel="calib" class="hidden">
+      <h2>Court points</h2>
+      <div class="role">
+        <label><input type="radio" name="role" value="fit" checked> Fit (anchor)</label>
+        <label><input type="radio" name="role" value="check"> Check (held out)</label>
+      </div>
+      <p class="keys">Pick a point, then click it on the image. Fit points build the homography. Check points are not used for fitting and measure its error. Use at least 4 fit points; 6 or more gives a leave-one-out error. <kbd>Del</kbd> removes the selected point. <kbd>K</kbd> switches role.</p>
+      <svg id="mini" viewBox="-1 -1 12.97 25.77"></svg>
+      <table id="anchors"></table>
+      <h2 style="margin-top:12px">Accuracy</h2>
+      <div id="calibstats" class="readout">No homography yet.</div>
+    </section>
+
+    <section data-panel="probe" class="hidden">
+      <h2>Probe points</h2>
+      <p class="keys">Click anywhere on the court to get court coordinates in metres. Points are saved to <code>probes.json</code>. <kbd>Del</kbd> removes the last point.</p>
+      <table id="probes"></table>
+    </section>
+  </aside>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const view = $('#view'), ctx = view.getContext('2d');
+const loupe = $('#loupe'), lctx = loupe.getContext('2d');
+const COLORS = { 1: '#3b9be3', 2: '#e3683b', 3: '#6cc070', 4: '#c06cc0' };
+
+let S = null;                 // server state
+let frames = [];              // original frame indices
+let cur = 0;                  // position in frames
+let mode = 'players';
+let activeId = 1;
+let selected = null;          // index of selected confirmed box
+let showSugg = true;
+let img = new Image();
+let drag = null;              // {u0,v0,u1,v1}
+let mouse = null;             // {u,v}
+let selAnchor = null;
+let role = 'fit';
+let saveTimer = null;
+const imgCache = new Map();
+
+function status(t, bad) { const el = $('#status'); el.textContent = t; el.className = bad ? 'warn' : ''; }
+
+async function load() {
+  const r = await fetch('/api/state');
+  S = await r.json();
+  frames = S.manifest.frames || [];
+  S.players.boxes = S.players.boxes || {};
+  S.players.done = S.players.done || [];
+  S.calibration = S.calibration || {};
+  $('#clip').textContent = `${S.name} · ${S.manifest.width}×${S.manifest.height} @ ${(+S.manifest.fps).toFixed(2)} fps`;
+  view.width = S.manifest.width; view.height = S.manifest.height;
+  $('#slider').max = frames.length - 1;
+  // resume at first frame not done
+  const done = new Set(S.players.done.map(String));
+  const firstTodo = frames.findIndex((f) => !done.has(String(f)));
+  cur = firstTodo < 0 ? 0 : firstTodo;
+  buildAnchors(); renderCalibStats(); renderProbes();
+  status('Ready');
+  goto(cur, false);
+}
+
+function frameKey(i = cur) { return String(frames[i]); }
+function boxes(i = cur) { return S.players.boxes[frameKey(i)] || []; }
+function setBoxes(list, i = cur) { S.players.boxes[frameKey(i)] = list; }
+function isDone(i = cur) { return S.players.done.includes(frames[i]); }
+function sugg(i = cur) { return (S.prelabels[frameKey(i)] || []); }
+
+function loadImg(i) {
+  const k = frames[i];
+  if (!imgCache.has(k)) { const im = new Image(); im.src = `/frames/${String(k).padStart(6, '0')}.jpg`; imgCache.set(k, im); }
+  return imgCache.get(k);
+}
+
+function goto(i, carry = true) {
+  i = Math.max(0, Math.min(frames.length - 1, i));
+  const from = cur;
+  cur = i; selected = null;
+  if (carry && mode === 'players' && i !== from && !isDone(i) && boxes(i).length === 0) carryFrom(nearestLabelled(i));
+  img = loadImg(i);
+  for (let k = 1; k <= 3; k++) if (i + k < frames.length) loadImg(i + k);
+  $('#slider').value = i;
+  img.complete ? draw() : (img.onload = draw);
+  updateInfo();
+}
+
+function nearestLabelled(i) {
+  for (let j = i - 1; j >= 0; j--) if (boxes(j).length) return j;
+  return null;
+}
+
+function iou(a, b) {
+  const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]), x2 = Math.min(a[2], b[2]), y2 = Math.min(a[3], b[3]);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  const ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter;
+  return ua > 0 ? inter / ua : 0;
+}
+
+function carryFrom(j) {
+  if (j === null) return;
+  const used = new Set();
+  const out = boxes(j).map((b) => {
+    let best = -1, bi = 0;
+    sugg().forEach((s, k) => { const v = iou(b.bbox, s.bbox); if (!used.has(k) && v > bi) { bi = v; best = k; } });
+    if (best >= 0 && bi >= 0.3) { used.add(best); return { id: b.id, bbox: sugg()[best].bbox.slice(), src: 'carry' }; }
+    return { id: b.id, bbox: b.bbox.slice(), src: 'copy' };
+  });
+  setBoxes(out);
+  scheduleSave();
+}
+
+// ---------------------------------------------------------------- homography
+function H() { return S.calibration && S.calibration.ok ? S.calibration.H_img_to_court : null; }
+function Hinv() { return S.calibration && S.calibration.ok ? S.calibration.H_court_to_img : null; }
+function apply(M, x, y) {
+  const w = M[2][0] * x + M[2][1] * y + M[2][2];
+  return [(M[0][0] * x + M[0][1] * y + M[0][2]) / w, (M[1][0] * x + M[1][1] * y + M[1][2]) / w];
+}
+function toCourt(u, v) { const M = H(); return M ? apply(M, u, v) : null; }
+
+// ---------------------------------------------------------------- drawing
+function px() { return view.width / view.getBoundingClientRect().width; } // image px per css px
+
+function draw() {
+  ctx.drawImage(img, 0, 0, view.width, view.height);
+  const lw = 2 * px();
+  ctx.lineWidth = lw; ctx.font = `${13 * px()}px system-ui`;
+
+  // court overlay
+  const Mi = Hinv();
+  if (Mi && (mode !== 'players' || true)) {
+    ctx.save(); ctx.globalAlpha = mode === 'players' ? 0.35 : 0.8; ctx.strokeStyle = '#e3a33b'; ctx.lineWidth = 1.5 * px();
+    for (const [, a, b] of S.court_lines_m) {
+      const p = apply(Mi, a[0], a[1]), q = apply(Mi, b[0], b[1]);
+      ctx.beginPath(); ctx.moveTo(p[0], p[1]); ctx.lineTo(q[0], q[1]); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  if (mode === 'players') {
+    if (showSugg) {
+      ctx.save(); ctx.setLineDash([6 * px(), 4 * px()]); ctx.strokeStyle = 'rgba(220,220,220,.7)'; ctx.lineWidth = 1.2 * px();
+      for (const s of sugg()) { const b = s.bbox; ctx.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]); }
+      ctx.restore();
+    }
+    boxes().forEach((bx, k) => {
+      const b = bx.bbox, c = COLORS[bx.id] || '#fff';
+      ctx.strokeStyle = c; ctx.lineWidth = (k === selected ? 4 : 2) * px();
+      ctx.setLineDash(bx.src === 'copy' ? [3 * px(), 3 * px()] : []);
+      ctx.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]);
+      ctx.setLineDash([]);
+      const fu = (b[0] + b[2]) / 2, fv = b[3];
+      ctx.fillStyle = c; ctx.beginPath(); ctx.arc(fu, fv, 4 * px(), 0, 7); ctx.fill();
+      let label = `P${bx.id}`;
+      const m = toCourt(fu, fv); if (m) label += ` (${m[0].toFixed(2)}, ${m[1].toFixed(2)} m)`;
+      ctx.fillRect(b[0], b[1] - 18 * px(), ctx.measureText(label).width + 8 * px(), 18 * px());
+      ctx.fillStyle = '#111'; ctx.fillText(label, b[0] + 4 * px(), b[1] - 5 * px());
+    });
+    if (drag) {
+      ctx.strokeStyle = COLORS[activeId]; ctx.lineWidth = 2 * px();
+      ctx.strokeRect(drag.u0, drag.v0, drag.u1 - drag.u0, drag.v1 - drag.v0);
+    }
+  }
+
+  if (mode === 'calib') {
+    const c = S.calibration || {};
+    const groups = [[c.anchors_px || {}, '#e3a33b'], [c.checks_px || {}, '#3b9be3']];
+    for (const [pts, col] of groups) for (const [n, uv] of Object.entries(pts)) {
+      ctx.strokeStyle = col; ctx.lineWidth = 2 * px();
+      const r = (n === selAnchor ? 10 : 6) * px();
+      ctx.beginPath(); ctx.moveTo(uv[0] - r, uv[1]); ctx.lineTo(uv[0] + r, uv[1]); ctx.moveTo(uv[0], uv[1] - r); ctx.lineTo(uv[0], uv[1] + r); ctx.stroke();
+      ctx.fillStyle = col; ctx.fillText(n, uv[0] + 8 * px(), uv[1] - 6 * px());
+    }
+  }
+
+  if (mode === 'probe') {
+    ctx.fillStyle = '#6cc070';
+    for (const p of S.probes.filter((p) => p.frame === frames[cur])) {
+      ctx.beginPath(); ctx.arc(p.u, p.v, 4 * px(), 0, 7); ctx.fill();
+      ctx.fillText(`(${p.x_m.toFixed(2)}, ${p.y_m.toFixed(2)})`, p.u + 7 * px(), p.v - 7 * px());
+    }
+  }
+  drawLoupe();
+}
+
+function drawLoupe() {
+  lctx.fillStyle = '#000'; lctx.fillRect(0, 0, loupe.width, loupe.height);
+  if (!mouse || !img.complete) return;
+  const zoom = 4, w = loupe.width / zoom;
+  lctx.imageSmoothingEnabled = false;
+  lctx.drawImage(view, mouse.u - w / 2, mouse.v - w / 2, w, w, 0, 0, loupe.width, loupe.height);
+  lctx.strokeStyle = '#e3a33b'; lctx.lineWidth = 1;
+  lctx.beginPath(); lctx.moveTo(loupe.width / 2, 0); lctx.lineTo(loupe.width / 2, loupe.height);
+  lctx.moveTo(0, loupe.height / 2); lctx.lineTo(loupe.width, loupe.height / 2); lctx.stroke();
+}
+
+function updateInfo() {
+  const done = S.players.done.length;
+  $('#frameinfo').innerHTML = `${cur + 1}/${frames.length} · frame ${frames[cur]} · t=${(frames[cur] / S.manifest.fps).toFixed(2)}s · ` +
+    (isDone() ? '<span class="pill done">done</span>' : '<span class="pill todo">not done</span>');
+  $('#progress').textContent = `${done} / ${frames.length} frames done · ${Object.values(S.players.boxes).reduce((a, l) => a + l.length, 0)} boxes`;
+}
+
+// ---------------------------------------------------------------- saving
+function scheduleSave() {
+  status('Unsaved…');
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(savePlayers, 400);
+}
+async function savePlayers() {
+  try {
+    const r = await fetch('/api/players', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(S.players) });
+    const j = await r.json();
+    status(`Saved · gt.txt has ${j.gt_rows} rows`);
+  } catch (e) { status('Save failed: ' + e, true); }
+}
+async function saveCalib() {
+  const c = S.calibration || {};
+  status('Fitting…');
+  const r = await fetch('/api/calibration', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ anchors_px: c.anchors_px || {}, checks_px: c.checks_px || {} }) });
+  S.calibration = await r.json();
+  status(S.calibration.ok ? 'Homography saved' : S.calibration.message);
+  buildAnchors(); renderCalibStats(); draw();
+}
+async function saveProbes() {
+  await fetch('/api/probes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(S.probes) });
+  status('Probes saved');
+}
+
+// ---------------------------------------------------------------- calibration panel
+function buildAnchors() {
+  const c = S.calibration || {};
+  const fit = c.anchors_px || {}, chk = c.checks_px || {};
+  const t = $('#anchors'); t.innerHTML = '<tr><th>Point</th><th>x, y (m)</th><th>err cm</th></tr>';
+  for (const [n, xy] of Object.entries(S.anchors_m)) {
+    const tr = document.createElement('tr');
+    tr.className = 'anchor' + (n in fit ? ' fit' : n in chk ? ' check' : '') + (n === selAnchor ? ' sel' : '');
+    const e = (c.check_cm || {})[n] ?? (c.leave_one_out_cm || {})[n] ?? (c.residual_cm || {})[n];
+    tr.innerHTML = `<td><span class="dot"></span>${n}</td><td>${xy[0].toFixed(2)}, ${xy[1].toFixed(2)}</td><td>${e ?? ''}</td>`;
+    tr.onclick = () => { selAnchor = n; buildAnchors(); draw(); };
+    t.appendChild(tr);
+  }
+  // mini court
+  const svg = $('#mini');
+  let s = '<rect x="-1" y="-1" width="12.97" height="25.77" fill="#3a2a20"/>';
+  for (const [, a, b] of S.court_lines_m) s += `<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="#ddd" stroke-width=".08"/>`;
+  s += `<line x1="-0.9" y1="11.885" x2="11.87" y2="11.885" stroke="#aaa" stroke-width=".12" stroke-dasharray=".3 .2"/>`;
+  for (const [n, xy] of Object.entries(S.anchors_m)) {
+    const col = n in fit ? '#e3a33b' : n in chk ? '#3b9be3' : '#777';
+    s += `<circle cx="${xy[0]}" cy="${xy[1]}" r="${n === selAnchor ? .55 : .3}" fill="${col}" stroke="${n === selAnchor ? '#fff' : 'none'}" stroke-width=".12"><title>${n}</title></circle>`;
+  }
+  s += '<text x="5.485" y="-0.2" fill="#aaa" font-size=".7" text-anchor="middle">far baseline</text>';
+  svg.innerHTML = s;
+}
+function renderCalibStats() {
+  const c = S.calibration || {};
+  if (!c.ok) { $('#calibstats').textContent = c.message || 'No homography yet.'; return; }
+  const f = (x) => x ? `mean ${x.mean_cm} cm · max ${x.max_cm} cm (n=${x.n})` : '—';
+  $('#calibstats').innerHTML =
+    `Fit points: ${c.num_anchors}<br>Fit residual: ${f(c.residual_summary)}<br>` +
+    `Leave-one-out: ${f(c.leave_one_out_summary)}<br>Held-out check: ${f(c.check_summary)}<br>` +
+    `<span class="keys">Report the leave-one-out and check errors, not the fit residual.</span>`;
+}
+function renderProbes() {
+  const t = $('#probes'); t.innerHTML = '<tr><th>frame</th><th>u, v px</th><th>x, y m</th></tr>';
+  for (const p of S.probes.slice().reverse()) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${p.frame}</td><td>${p.u.toFixed(0)}, ${p.v.toFixed(0)}</td><td>${p.x_m.toFixed(2)}, ${p.y_m.toFixed(2)}</td>`;
+    t.appendChild(tr);
+  }
+}
+
+// ---------------------------------------------------------------- input
+function imgPt(e) {
+  const r = view.getBoundingClientRect();
+  return { u: (e.clientX - r.left) * view.width / r.width, v: (e.clientY - r.top) * view.height / r.height };
+}
+function inside(b, p) { return p.u >= b[0] && p.u <= b[2] && p.v >= b[1] && p.v <= b[3]; }
+
+view.addEventListener('mousedown', (e) => {
+  const p = imgPt(e);
+  if (mode === 'players') {
+    const k = boxes().findIndex((b) => inside(b.bbox, p));
+    if (k >= 0) { selected = k; draw(); return; }
+    drag = { u0: p.u, v0: p.v, u1: p.u, v1: p.v };
+  } else if (mode === 'calib') {
+    if (!selAnchor) { status('Pick a court point in the list first', true); return; }
+    const c = S.calibration = S.calibration || {};
+    c.anchors_px = c.anchors_px || {}; c.checks_px = c.checks_px || {};
+    delete c.anchors_px[selAnchor]; delete c.checks_px[selAnchor];
+    (role === 'fit' ? c.anchors_px : c.checks_px)[selAnchor] = [Math.round(p.u * 10) / 10, Math.round(p.v * 10) / 10];
+    const names = Object.keys(S.anchors_m), placed = { ...c.anchors_px, ...c.checks_px };
+    const nxt = names.slice(names.indexOf(selAnchor) + 1).find((n) => !(n in placed));
+    selAnchor = nxt || selAnchor;
+    saveCalib();
+  } else if (mode === 'probe') {
+    const m = toCourt(p.u, p.v);
+    if (!m) { status('Fit a homography first (Homography tab)', true); return; }
+    S.probes.push({ frame: frames[cur], u: Math.round(p.u * 10) / 10, v: Math.round(p.v * 10) / 10, x_m: +m[0].toFixed(3), y_m: +m[1].toFixed(3) });
+    renderProbes(); draw(); saveProbes();
+  }
+});
+view.addEventListener('mousemove', (e) => {
+  mouse = imgPt(e);
+  if (drag) { drag.u1 = mouse.u; drag.v1 = mouse.v; }
+  const m = toCourt(mouse.u, mouse.v);
+  $('#cursor').textContent = `px (${mouse.u.toFixed(0)}, ${mouse.v.toFixed(0)})` + (m ? ` · court (${m[0].toFixed(2)}, ${m[1].toFixed(2)}) m` : '');
+  draw();
+});
+window.addEventListener('mouseup', () => {
+  if (!drag) return;
+  const b = [Math.min(drag.u0, drag.u1), Math.min(drag.v0, drag.v1), Math.max(drag.u0, drag.u1), Math.max(drag.v0, drag.v1)];
+  const p = { u: drag.u0, v: drag.v0 };
+  drag = null;
+  if (b[2] - b[0] < 6 && b[3] - b[1] < 6) {
+    // a click: take a suggestion under the cursor (smallest one wins)
+    const hits = sugg().filter((s) => inside(s.bbox, p)).sort((a, c) => (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]) - (c.bbox[2] - c.bbox[0]) * (c.bbox[3] - c.bbox[1]));
+    if (!hits.length) { draw(); return; }
+    putBox(hits[0].bbox.slice(), 'sugg');
+  } else putBox(b.map((v) => Math.round(v * 10) / 10), 'drawn');
+});
+function putBox(bbox, src) {
+  const list = boxes().filter((b) => b.id !== activeId);
+  list.push({ id: activeId, bbox, src });
+  setBoxes(list); selected = list.length - 1; scheduleSave(); draw();
+  // move to the next free ID so a two-click frame is fast
+  const used = new Set(list.map((b) => b.id));
+  if (activeId <= 2 && !used.has(activeId === 1 ? 2 : 1)) setActive(activeId === 1 ? 2 : 1);
+}
+function setActive(id) {
+  activeId = id;
+  document.querySelectorAll('.ids button').forEach((b) => b.classList.toggle('on', +b.dataset.id === id));
+}
+document.querySelectorAll('.ids button').forEach((b) => b.onclick = () => setActive(+b.dataset.id));
+document.querySelectorAll('.tabs button').forEach((b) => b.onclick = () => {
+  mode = b.dataset.mode;
+  document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
+  document.querySelectorAll('[data-panel]').forEach((p) => p.classList.toggle('hidden', p.dataset.panel !== mode));
+  draw();
+});
+document.querySelectorAll('input[name=role]').forEach((r) => r.onchange = () => role = r.value);
+$('#prev').onclick = () => goto(cur - 1);
+$('#next').onclick = () => goto(cur + 1);
+$('#slider').oninput = (e) => goto(+e.target.value);
+
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'range' && e.target.type !== 'radio') return;
+  const step = e.shiftKey ? 10 : 1;
+  if (e.key === 'ArrowRight') { e.preventDefault(); goto(cur + step); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); goto(cur - step); }
+  else if (mode === 'players') {
+    if ('1234'.includes(e.key)) setActive(+e.key);
+    else if (e.key === ' ') {
+      e.preventDefault();
+      if (!isDone()) S.players.done.push(frames[cur]);
+      setBoxes(boxes().map((b) => ({ ...b, src: b.src === 'copy' ? 'confirmed' : b.src })));
+      scheduleSave(); goto(cur + 1); setActive(1);
+    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (selected !== null) { const l = boxes(); l.splice(selected, 1); setBoxes(l); selected = null; scheduleSave(); draw(); }
+    } else if (e.key === 'c' || e.key === 'C') { carryFrom(nearestLabelled(cur)); draw(); }
+    else if (e.key === 'u' || e.key === 'U') { S.players.done = S.players.done.filter((f) => f !== frames[cur]); scheduleSave(); updateInfo(); }
+    else if (e.key === 'h' || e.key === 'H') { showSugg = !showSugg; draw(); }
+  } else if (mode === 'calib') {
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      const c = S.calibration || {};
+      if (selAnchor) { delete (c.anchors_px || {})[selAnchor]; delete (c.checks_px || {})[selAnchor]; saveCalib(); }
+    } else if (e.key === 'k' || e.key === 'K') {
+      role = role === 'fit' ? 'check' : 'fit';
+      document.querySelector(`input[name=role][value=${role}]`).checked = true;
+    }
+  } else if (mode === 'probe') {
+    if (e.key === 'Delete' || e.key === 'Backspace') { S.probes.pop(); renderProbes(); draw(); saveProbes(); }
+  }
+  updateInfo();
+});
+window.addEventListener('resize', draw);
+load().catch((e) => status('Failed to load: ' + e, true));
+</script>
+</body>
+</html>

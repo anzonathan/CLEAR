@@ -64,6 +64,14 @@ export default function DevLayout({ children }: { children: React.ReactNode }) {
             </svg>
             Data prep
           </Link>
+          <Link href="/dev/annotate" className={pathname.startsWith('/dev/annotate') ? 'active' : ''}>
+            <svg className="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <rect x="7" y="7" width="6" height="9" />
+              <circle cx="16.5" cy="16.5" r="1.5" />
+            </svg>
+            Annotate
+          </Link>
           <Link href="/dev/streaming" className={pathname.startsWith('/dev/streaming') ? 'active' : ''}>
             <svg className="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M5 12.55a11 11 0 0 1 14.08 0" />

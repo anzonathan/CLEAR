@@ -17,3 +17,7 @@ models/*.pt
 .env.*
 !.env.example
 .claude/worktrees/
+
+# Annotator: extracted frames and downloaded YOLO weights
+data/annotations/*/frames/
+/yolov8*.pt

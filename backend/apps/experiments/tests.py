@@ -589,6 +589,16 @@ class ShareReportTests(TestCase):
         services.set_results(exp.runs.get(fraction=50), 'unseen', {'player_map50': 0.71, 'ball_f1': 0.85})
         services.set_results(exp.runs.get(fraction=50), 'run', {'train_min': 12.5, 'fps': 31})
         SweepNote.objects.create(key='results', text='Players plateau after 50%.')
+        # A training job with two epochs of curves on disk
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        override = override_settings(CLEAR_DATA_DIR=Path(self.tmp.name))
+        override.enable()
+        self.addCleanup(override.disable)
+        job = TrainingJob.objects.create(experiment=exp, params={'target': 'player', 'fractions': [50], 'epochs_frozen': 1, 'epochs_full': 1, 'imgsz': 640})
+        d = training.run_dir(job, 50, 's2')
+        d.mkdir(parents=True)
+        (d / 'results.csv').write_text('epoch,train/box_loss,metrics/mAP50(B)\n1,1.2,0.4\n2,0.9,0.6\n')
 
     def _link(self, **body):
         r = self.dev.post('/api/dev/sweep/share/', body, format='json')
@@ -609,6 +619,12 @@ class ShareReportTests(TestCase):
 
         data = json.loads(anon.get(link['path'] + 'report.json').content)
         self.assertEqual(data['experiments'][0]['runs'][0]['fraction'], 0)
+        job = data['training_jobs'][0]
+        self.assertEqual(job['epochs']['50'][1], {'epoch': 2, 'phase': 's2', 'box_loss': 0.9, 'cls_loss': None,
+                                                  'map50': 0.6, 'precision': None, 'recall': None})
+        self.assertEqual(job['progress']['steps_done'], 0)
+        self.assertIn('Training curves: UCU players (job', md)
+        self.assertIn('| 50% | 2 | 0.600 | s2 epoch 2 | 0.600 | 1.200 | 0.900 |', md)
         self.assertIn('player_map50', anon.get(link['path'] + 'results.csv').content.decode())
         self.assertNotIn('Alice', anon.get(link['path'] + 'batches.csv').content.decode())
         self.assertEqual(anon.get(link['path'] + 'secrets.txt').status_code, 404)

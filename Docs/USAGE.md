@@ -159,7 +159,7 @@ A notebook-style page for testing how training volume, capture quality and model
 
 Downloads are separate files: **Notebook (.ipynb)**, **Results CSV**, **Batches CSV** and **Models CSV**. Put the CSVs next to the notebook and run it.
 
-**Share report** makes a no-login link to the whole sweep: one Markdown page with targets, data, every experiment's results per split (0% = pretrained base), models, the fine-tuned vs pretrained benchmark, training jobs and comments. Paste it to an LLM to write the report. The page links to `report.json` (everything), `results.csv` and `batches.csv` beside it. Links last 1 to 90 days and can be revoked. Player names are replaced by a game id unless you tick **Include player names**. Anyone with the link can read it.
+**Share report** makes a no-login link to the whole sweep: one Markdown page with targets, data, every experiment's results per split (0% = pretrained base), models, the fine-tuned vs pretrained benchmark, training jobs and comments. Paste it to an LLM to write the report. The page links to `report.json` (everything, including every training epoch's loss and val mAP50, job progress and the end of each job's log), `results.csv` and `batches.csv` beside it, so `curl <link>report.json` gets it all. From the server, `python manage.py sweep_share --hours 24` prints a link. Links last 1 to 90 days and can be revoked. Player names are replaced by a game id unless you tick **Include player names**. Anyone with the link can read it.
 
 ### Training (`/dev/sweep/training`)
 

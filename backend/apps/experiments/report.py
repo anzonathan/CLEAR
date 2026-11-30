@@ -17,7 +17,7 @@ from pathlib import Path
 from django.utils import timezone
 
 from . import metrics as M
-from . import services
+from . import services, training
 from .models import DataBatch, DetectorModel, Experiment, SweepNote, TrainingJob
 
 SPLIT_LABEL = dict(M.SPLITS)
@@ -86,10 +86,18 @@ def bundle(include_names=False):
         })
 
     jobs = []
-    for j in TrainingJob.objects.select_related('experiment'):
+    for j in TrainingJob.objects.select_related('experiment__base_model'):
         st = j.state or {}
+        detail = training.job_data(j, detail=True)
         jobs.append({
-            'experiment': j.experiment.name, 'status': j.status, 'params': j.params,
+            'id': j.id, 'experiment': j.experiment.name, 'status': j.status, 'params': j.params,
+            'message': j.message,
+            'progress': {'steps_done': detail['steps_done'], 'steps_total': detail['steps_total'],
+                         'steps': detail['steps'], 'current': j.current},
+            # Per fraction, every epoch of both phases (s1 frozen backbone, s2 full network):
+            # {epoch, phase, box_loss, cls_loss, map50, precision, recall} on the val split.
+            'epochs': detail['history'],
+            'log_tail': detail['log'],
             'train_minutes': {f: round(s / 60, 1) for f, s in (st.get('train_s') or {}).items()},
             'images': {k: v for k, v in (st.get('counts') or {}).items() if k != 'skipped_batches'},
             'skipped_batches': len((st.get('counts') or {}).get('skipped_batches') or []),
@@ -118,6 +126,10 @@ def _fmt(v, key=None):
         m = BY_KEY.get(key or '')
         return f'{v:.3f}' if m and m.get('max') == 1 else f'{v:g}'
     return str(v)
+
+
+def _loss(v):
+    return '–' if v is None else f'{v:.3f}'
 
 
 def _verdict(key, v, split):
@@ -238,6 +250,20 @@ def markdown(b, links=None):
                          f'{j["params"].get("epochs_frozen")} + {j["params"].get("epochs_full")}', j['params'].get('imgsz'),
                          ', '.join(f'{f}%: {m}' for f, m in j['train_minutes'].items()) or '–', j['error'] or '']
                         for j in b['training_jobs']]), '']
+        for j in b['training_jobs']:
+            if not j['epochs']:
+                continue
+            out += [f'### Training curves: {j["experiment"]} (job {j["id"][:6]}, {j["status"]})', '',
+                    'Val split, per fraction. Phase s1 = frozen backbone, s2 = full network. Every epoch is in report.json.', '']
+            rows = []
+            for f, eps in j['epochs'].items():
+                scored = [e for e in eps if e.get('map50') is not None]
+                best = max(scored, key=lambda e: e['map50']) if scored else None
+                last = eps[-1]
+                rows.append([f'{f}%', len(eps), _fmt(best['map50'], 'player_map50') if best else '–',
+                             f'{best["phase"]} epoch {best["epoch"]}' if best else '–',
+                             _fmt(last.get('map50'), 'player_map50'), _loss(eps[0].get('box_loss')), _loss(last.get('box_loss'))])
+            out += [_table(['Fraction', 'Epochs', 'Best val mAP50', 'At', 'Last val mAP50', 'First box loss', 'Last box loss'], rows), '']
     else:
         out += ['_No training jobs yet._', '']
 

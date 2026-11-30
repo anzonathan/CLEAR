@@ -32,7 +32,14 @@ interface Row {
   progress: number | null;
   uploadId: string | null;
   error: string;
+  phase: Phase;
+  /** Upload speed in bytes per second (smoothed) while sending. */
+  rate: number | null;
+  /** The game the file ended up in, once saved. */
+  savedGame: { id: string; title: string } | null;
 }
+
+type Phase = 'ready' | 'queued' | 'uploading' | 'uploaded' | 'saving' | 'saved' | 'waiting' | 'error';
 
 interface GroupMeta {
   title: string;
@@ -47,6 +54,10 @@ const targetValue = (t: Target) => (t.kind === 'new' ? `new:${t.group}` : t.kind
 const parseTarget = (v: string): Target =>
   v.startsWith('new:') ? { kind: 'new', group: Number(v.slice(4)) } : v.startsWith('game:') ? { kind: 'game', id: v.slice(5) } : { kind: 'later' };
 const freeEnds = (g: DevGame) => ENDS.filter((e) => !g.videos?.[e]?.raw);
+const fmtRate = (bps: number) => `${(bps / 1024 ** 2).toFixed(bps >= 10 * 1024 ** 2 ? 0 : 1)} MB/s`;
+const fmtLeft = (s: number) =>
+  !isFinite(s) ? '' : s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min left` : s >= 60 ? `${Math.round(s / 60)} min left` : `${Math.max(1, Math.round(s))} s left`;
+const isDone = (r: Row) => r.phase === 'saved' || r.phase === 'waiting';
 
 export default function UploadRecordingsPage() {
   const [rows, setRows] = useState<Row[]>([]);
@@ -90,6 +101,9 @@ export default function UploadRecordingsPage() {
               progress: 1,
               uploadId: u.id,
               error: '',
+              phase: 'uploaded',
+              rate: null,
+              savedGame: null,
             },
           ]
     );
@@ -108,6 +122,9 @@ export default function UploadRecordingsPage() {
         progress: null,
         uploadId: null,
         error: '',
+        phase: 'ready' as Phase,
+        rate: null,
+        savedGame: null,
       }));
       return [...prev, ...added];
     });
@@ -115,9 +132,11 @@ export default function UploadRecordingsPage() {
 
   const update = (key: string, patch: Partial<Row>) => setRows((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
 
-  const inGroup = (r: Row, g: number) => r.target.kind === 'new' && r.target.group === g;
+  const inGroup = (r: Row, g: number) => r.target.kind === 'new' && r.target.group === g && !isDone(r);
+  const open = rows.filter((r) => !isDone(r));
   const groupIds = useMemo(
-    () => Array.from(new Set(rows.flatMap((r) => (r.target.kind === 'new' ? [r.target.group] : [])))).sort((a, b) => a - b),
+    () =>
+      Array.from(new Set(rows.flatMap((r) => (r.target.kind === 'new' && !isDone(r) ? [r.target.group] : [])))).sort((a, b) => a - b),
     [rows]
   );
   const meta = (g: number): GroupMeta => {
@@ -136,9 +155,9 @@ export default function UploadRecordingsPage() {
       if (!meta(g).pair) out.push(`New game ${g}: choose the players.`);
       return out;
     }),
-    ...Array.from(new Set(rows.flatMap((r) => (r.target.kind === 'game' ? [r.target.id] : [])))).flatMap((id) => {
+    ...Array.from(new Set(open.flatMap((r) => (r.target.kind === 'game' ? [r.target.id] : [])))).flatMap((id) => {
       const g = gameById[id];
-      const members = rows.filter((r) => r.target.kind === 'game' && r.target.id === id);
+      const members = open.filter((r) => r.target.kind === 'game' && r.target.id === id);
       const out: string[] = [];
       for (const e of ENDS) {
         const n = members.filter((r) => r.end === e).length;
@@ -149,64 +168,135 @@ export default function UploadRecordingsPage() {
     }),
   ];
 
+  /** Send one file, tracking speed. Returns the upload id, or null on failure (the row shows why). */
+  const sendFile = async (r: Row): Promise<string | null> => {
+    if (r.uploadId) return r.uploadId;
+    if (!r.file) return null;
+    const file = r.file;
+    update(r.key, { phase: 'uploading', progress: 0, error: '', rate: null });
+    let last = { t: performance.now(), f: 0 };
+    let rate: number | null = null;
+    try {
+      const id = await uploadVideoFile(file, (f) => {
+        const now = performance.now();
+        const dt = (now - last.t) / 1000;
+        if (dt > 0.5) {
+          const inst = ((f - last.f) * file.size) / dt;
+          rate = rate == null ? inst : rate * 0.7 + inst * 0.3;
+          last = { t: now, f };
+        }
+        update(r.key, { progress: f, rate });
+      });
+      update(r.key, { uploadId: id, progress: 1, phase: 'uploaded', rate: null });
+      return id;
+    } catch (err) {
+      update(r.key, { error: err instanceof Error ? err.message : 'Upload failed', progress: null, phase: 'error', rate: null });
+      return null;
+    }
+  };
+
+  /**
+   * Work game by game: upload that game's files, then save the game straight away, so a long batch
+   * gives finished games as it goes and one failed file does not hold up the others.
+   */
   const submit = async () => {
+    const batch = rows.filter((r) => !isDone(r));
+    if (!batch.length) return;
     setBusy(true);
     const created: DevGame[] = [];
+    let later = 0;
+    setRows((prev) => prev.map((r) => (isDone(r) ? r : { ...r, phase: r.uploadId ? 'uploaded' : 'queued', error: '' })));
+    type Job = { label: string; rows: Row[]; save: (ids: Record<string, string>) => Promise<DevGame | null> };
+    const jobs: Job[] = [];
+    for (const g of groupIds) {
+      const members = batch.filter((r) => inGroup(r, g));
+      const m = meta(g);
+      jobs.push({
+        label: m.title || `New game ${g}`,
+        rows: members,
+        save: (ids) => {
+          const ends: Partial<Record<GameEnd, string>> = {};
+          members.forEach((r) => (ends[r.end] = ids[r.key]));
+          return createUploadGame({ connection_id: m.pair, title: m.title, court_mode: m.courtMode, ends });
+        },
+      });
+    }
+    for (const r of batch) {
+      if (r.target.kind === 'game') {
+        const id = r.target.id;
+        jobs.push({ label: gameById[id]?.title ?? 'Game', rows: [r], save: (ids) => attachUploadToGame(id, r.end, ids[r.key]) });
+      } else if (r.target.kind === 'later') {
+        jobs.push({ label: 'Assign later', rows: [r], save: async () => null });
+      }
+    }
     try {
-      // Upload one file at a time: phones' videos are large and the link is the bottleneck.
-      const ids: Record<string, string> = {};
-      for (const r of rows) {
-        if (r.uploadId || !r.file) {
-          if (r.uploadId) ids[r.key] = r.uploadId;
+      for (const job of jobs) {
+        const ids: Record<string, string> = {};
+        for (const r of job.rows) {
+          const id = await sendFile(r);
+          if (id) ids[r.key] = id;
+        }
+        if (job.rows.some((r) => !ids[r.key])) {
+          job.rows.filter((r) => ids[r.key]).forEach((r) =>
+            update(r.key, { phase: 'error', error: 'Uploaded; the other file of this game failed. Press Upload again to retry.' })
+          );
           continue;
         }
-        const file = r.file;
-        update(r.key, { progress: 0, error: '' });
+        if (job.label === 'Assign later' && job.rows[0].target.kind === 'later') {
+          later += 1;
+          update(job.rows[0].key, { phase: 'waiting' });
+          continue;
+        }
+        job.rows.forEach((r) => update(r.key, { phase: 'saving' }));
         try {
-          const id = await uploadVideoFile(file, (f) => update(r.key, { progress: f }));
-          ids[r.key] = id;
-          update(r.key, { uploadId: id, progress: 1 });
+          const game = await job.save(ids);
+          if (game) {
+            created.push(game);
+            setDone((prev) => [game, ...prev]);
+            job.rows.forEach((r) => update(r.key, { phase: 'saved', savedGame: { id: game.id, title: game.title } }));
+            toast.success(`Saved: ${game.title}`);
+          }
         } catch (err) {
-          update(r.key, { error: err instanceof Error ? err.message : 'Upload failed', progress: null });
-          throw err;
+          const msg = err instanceof Error ? err.message : 'Could not save the game';
+          job.rows.forEach((r) => update(r.key, { phase: 'error', error: msg }));
         }
       }
-      for (const g of groupIds) {
-        const members = rows.filter((r) => inGroup(r, g));
-        const m = meta(g);
-        const ends: Partial<Record<GameEnd, string>> = {};
-        members.forEach((r) => (ends[r.end] = ids[r.key]));
-        try {
-          const game = await createUploadGame({ connection_id: m.pair, title: m.title, court_mode: m.courtMode, ends });
-          created.push(game);
-          setRows((prev) => prev.filter((r) => !inGroup(r, g)));
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Could not create the game';
-          members.forEach((r) => update(r.key, { error: msg }));
-        }
-      }
-      for (const r of rows) {
-        if (r.target.kind !== 'game') continue;
-        try {
-          const game = await attachUploadToGame(r.target.id, r.end, ids[r.key]);
-          created.push(game);
-          setRows((prev) => prev.filter((x) => x.key !== r.key));
-        } catch (err) {
-          update(r.key, { error: err instanceof Error ? err.message : 'Could not add it to the game' });
-        }
-      }
-      const later = rows.filter((r) => r.target.kind === 'later').length;
-      setRows((prev) => prev.filter((r) => r.target.kind !== 'later'));
-      if (created.length) toast.success(`${created.length} game(s) saved`);
       if (later) toast.success(`${later} file(s) uploaded`, { description: 'They wait under "On the server" until you assign them.' });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Upload failed');
     } finally {
-      setDone((prev) => [...created, ...prev]);
       setBusy(false);
       loadServer();
     }
   };
+
+  // Warn before leaving while files are still being sent.
+  useEffect(() => {
+    if (!busy) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [busy]);
+
+  const batchStats = useMemo(() => {
+    const sending = rows.filter((r) => r.file && r.phase !== 'ready');
+    if (!sending.length) return null;
+    const total = sending.reduce((t, r) => t + r.size, 0);
+    const sent = sending.reduce((t, r) => t + (r.uploadId ? r.size : (r.progress ?? 0) * r.size), 0);
+    const current = rows.find((r) => r.phase === 'uploading');
+    const idx = current ? sending.indexOf(current) + 1 : null;
+    const left = current?.rate ? (total - sent) / current.rate : NaN;
+    return {
+      total,
+      sent,
+      label: current ? `Sending file ${idx} of ${sending.length}: ${current.name}` : busy ? 'Saving games…' : 'Done',
+      rate: current?.rate ?? null,
+      left,
+      saved: rows.filter((r) => r.phase === 'saved').length,
+      failed: rows.filter((r) => r.phase === 'error').length,
+    };
+  }, [rows, busy]);
 
   return (
     <>
@@ -253,6 +343,31 @@ export default function UploadRecordingsPage() {
         </p>
 
         {rows.length > 0 && (
+          <p className="up-steps">
+            <b>Before you upload,</b> choose for each file which game it belongs to and which end it was filmed from. Files in
+            the same new game become its End A and End B. Nothing is sent until you press Upload.
+          </p>
+        )}
+
+        {batchStats && (
+          <div className="up-overall" aria-live="polite">
+            <div className="up-overall-top">
+              <b>{batchStats.label}</b>
+              <span className="muted">
+                {fmtSize(batchStats.sent)} of {fmtSize(batchStats.total)}
+                {batchStats.rate ? ` · ${fmtRate(batchStats.rate)} · ${fmtLeft(batchStats.left)}` : ''}
+                {batchStats.saved ? ` · ${batchStats.saved} saved` : ''}
+                {batchStats.failed ? ` · ${batchStats.failed} failed` : ''}
+              </span>
+            </div>
+            <div className="ann-bar" role="progressbar" aria-label="All uploads" aria-valuenow={Math.round((100 * batchStats.sent) / batchStats.total)} aria-valuemin={0} aria-valuemax={100}>
+              <i style={{ width: `${(100 * batchStats.sent) / batchStats.total}%` }} />
+            </div>
+            {busy && <span className="muted">Keep this tab open until it finishes. If it closes, pick the same files again to resume.</span>}
+          </div>
+        )}
+
+        {rows.length > 0 && (
           <div className="pa-table-wrap">
             <table className="ann-table up-table">
               <thead>
@@ -286,7 +401,7 @@ export default function UploadRecordingsPage() {
                         className="ann-select"
                         aria-label={`Game for ${r.name}`}
                         value={targetValue(r.target)}
-                        disabled={busy}
+                        disabled={busy || isDone(r)}
                         onChange={(e) => {
                           const t = parseTarget(e.target.value);
                           const tg = t.kind === 'game' ? gameById[t.id] : undefined;
@@ -297,6 +412,7 @@ export default function UploadRecordingsPage() {
                           {Array.from({ length: rows.length }, (_, i) => i + 1).map((n) => (
                             <option key={n} value={`new:${n}`}>
                               New game {n}
+                              {groups[n]?.title ? ` · ${groups[n].title}` : ''}
                             </option>
                           ))}
                         </optgroup>
@@ -320,7 +436,7 @@ export default function UploadRecordingsPage() {
                           className="ann-select"
                           aria-label={`End for ${r.name}`}
                           value={r.end}
-                          disabled={busy}
+                          disabled={busy || isDone(r)}
                           onChange={(e) => update(r.key, { end: e.target.value as GameEnd })}
                         >
                           {ENDS.map((e) => (
@@ -333,26 +449,45 @@ export default function UploadRecordingsPage() {
                       )}
                     </td>
                     <td>
-                      {r.error ? (
-                        <span className="dp-error">{r.error}</span>
-                      ) : r.uploadId ? (
-                        <span className="status-chip analysis-done">Uploaded</span>
-                      ) : r.progress !== null ? (
-                        <div className="ann-bar" role="progressbar" aria-label={`Uploading ${r.name}`} aria-valuenow={Math.round(r.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
-                          <i style={{ width: `${r.progress * 100}%` }} />
-                        </div>
-                      ) : (
-                        <span className="muted">Ready</span>
-                      )}
+                      <div className="up-status">
+                        {r.phase === 'uploading' && r.progress !== null ? (
+                          <>
+                            <div className="ann-bar" role="progressbar" aria-label={`Uploading ${r.name}`} aria-valuenow={Math.round(r.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+                              <i style={{ width: `${r.progress * 100}%` }} />
+                            </div>
+                            <span className="muted">
+                              {Math.floor(r.progress * 100)}% · {fmtSize(r.progress * r.size)} of {fmtSize(r.size)}
+                              {r.rate ? ` · ${fmtRate(r.rate)} · ${fmtLeft(((1 - r.progress) * r.size) / r.rate)}` : ''}
+                            </span>
+                          </>
+                        ) : r.phase === 'error' ? (
+                          <span className="dp-error">{r.error}</span>
+                        ) : r.phase === 'saved' && r.savedGame ? (
+                          <span>
+                            <span className="status-chip analysis-done">Saved</span>{' '}
+                            <Link href={`/dev/games/${r.savedGame.id}`}>{r.savedGame.title}</Link>
+                          </span>
+                        ) : r.phase === 'waiting' ? (
+                          <span className="status-chip">On the server, not assigned</span>
+                        ) : r.phase === 'saving' ? (
+                          <span className="status-chip analysis-running">Saving to game…</span>
+                        ) : r.phase === 'uploaded' ? (
+                          <span className="status-chip analysis-done">Uploaded</span>
+                        ) : r.phase === 'queued' ? (
+                          <span className="muted">Waiting its turn</span>
+                        ) : (
+                          <span className="muted">Ready</span>
+                        )}
+                      </div>
                     </td>
                     <td>
                       <button
                         type="button"
                         className="btn btn-ghost dp-small"
-                        disabled={busy}
+                        disabled={busy && !isDone(r)}
                         onClick={() => setRows((prev) => prev.filter((x) => x.key !== r.key))}
                       >
-                        Remove
+                        {isDone(r) ? 'Clear' : 'Remove'}
                       </button>
                     </td>
                   </tr>
@@ -410,7 +545,7 @@ export default function UploadRecordingsPage() {
         </section>
       )}
 
-      {rows.length > 0 && (
+      {open.length > 0 && (
         <section className="panel" aria-labelledby="games-h">
           <div className="section-heading">
             <h3 id="games-h">Games</h3>
@@ -478,8 +613,12 @@ export default function UploadRecordingsPage() {
               ))}
             </ul>
           )}
-          <button type="button" className="btn btn-primary" disabled={busy || problems.length > 0} onClick={submit}>
-            {busy ? 'Uploading…' : rows.some((r) => r.file && !r.uploadId) ? 'Upload and save' : 'Save'}
+          <button type="button" className="btn btn-primary" disabled={busy || problems.length > 0 || open.length === 0} onClick={submit}>
+            {busy
+              ? 'Uploading…'
+              : open.some((r) => r.file && !r.uploadId)
+                ? `Upload ${open.filter((r) => r.file && !r.uploadId).length} file(s) and save`
+                : 'Save'}
           </button>
         </section>
       )}

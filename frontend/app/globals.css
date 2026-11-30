@@ -2141,3 +2141,10 @@ body { background: var(--paper); }
 .dp-table .dp-game-row .dp-game-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dp-table .dp-game-row .dp-game-head > span { display: flex; flex-direction: column; gap: 2px; color: var(--text); }
 .dp-table tbody + tbody .dp-game-row td, .dp-table tbody + tbody .dp-game-row th { border-top: 10px solid transparent; background-clip: padding-box; }
+
+/* Upload recordings: status per file and for the whole batch */
+.up-steps { margin: 12px 0 8px; }
+.up-status { display: grid; gap: 4px; min-width: 180px; }
+.up-status .muted { font-size: .82rem; font-variant-numeric: tabular-nums; }
+.up-overall { display: grid; gap: 6px; margin: 12px 0; padding: 12px; border-radius: 10px; background: var(--surface-2, rgba(0,0,0,.04)); }
+.up-overall-top { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; font-variant-numeric: tabular-nums; }

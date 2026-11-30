@@ -108,11 +108,13 @@ export default function UploadRecordingsPage() {
           ]
     );
 
-  const addFiles = (list: FileList | null) => {
-    if (!list?.length) return;
+  // Takes a plain array: a FileList is live, and the input is cleared right after picking, which
+  // would empty it before React runs the state update below.
+  const addFiles = (list: File[]) => {
+    if (!list.length) return;
     setRows((prev) => {
       const used = nextGroup(prev) - 1;
-      const added = Array.from(list).map((file, i) => ({
+      const added = list.map((file, i) => ({
         key: `${file.name}-${file.size}-${file.lastModified}-${Math.random().toString(36).slice(2, 7)}`,
         file,
         name: file.name,
@@ -321,21 +323,27 @@ export default function UploadRecordingsPage() {
         <div className="section-heading">
           <h3 id="files-h">Files</h3>
         </div>
-        <label className="field">
-          VIDEO FILES
-          <div className="input-shell">
+        <div className="up-pick">
+          <label className={`btn btn-primary up-pick-btn ${busy ? 'disabled' : ''}`}>
+            Choose videos
             <input
               type="file"
               multiple
               accept="video/*,.mov,.mkv"
               disabled={busy}
+              className="sr-only"
               onChange={(e) => {
-                addFiles(e.target.files);
-                e.target.value = '';
+                addFiles(Array.from(e.target.files ?? []));
+                e.target.value = ''; // so the same file can be picked again (to resume)
               }}
             />
-          </div>
-        </label>
+          </label>
+          <span className="muted" aria-live="polite">
+            {rows.length === 0
+              ? 'No videos added yet. You can pick several at once, and add more later.'
+              : `${rows.length} video${rows.length === 1 ? '' : 's'} added below · ${fmtSize(rows.reduce((t, r) => t + r.size, 0))}`}
+          </span>
+        </div>
         <p className="muted dp-note">
           Large files upload in parts. If an upload stops, pick the same file again and it carries on from where it stopped.
           Recording time is read from each file (iPhones and most Android phones save it), which gives a first guess at how the

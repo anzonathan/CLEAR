@@ -6,10 +6,13 @@ import { useParams, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import {
   analyzeDevGame,
+  activateSweepModel,
   cancelDevGameAnalysis,
   createAnnotationJobs,
+  deactivateSweepModels,
   devGameChartUrl,
   getDevGame,
+  getSweepModels,
   nextDevGame,
   recordDevGame,
   startDevGame,
@@ -18,6 +21,7 @@ import {
   AnalysisReport,
   DevGame,
   GameEnd,
+  SweepModel,
 } from '@/lib/api';
 import { END_LABEL, formatWhen, STATUS_LABEL } from '@/lib/game-format';
 import { CameraFeed, LiveCourt } from '@/components/LiveFeeds';
@@ -211,6 +215,54 @@ function CalibrationStrip({ game, onChange }: { game: DevGame; onChange: (g: Dev
   );
 }
 
+/** Pick the player detector live games load. Same switch as Sweep > Models; no hot-swap. */
+function DetectorPicker({ live }: { live: boolean }) {
+  const [models, setModels] = useState<SweepModel[] | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    getSweepModels()
+      .then((r) => setModels(r.models))
+      .catch((err) => toast.error('Could not load models', { description: err instanceof Error ? err.message : undefined }));
+  }, []);
+  const active = models?.find((m) => m.active)?.id ?? '';
+  const choose = async (id: string) => {
+    setSaving(true);
+    try {
+      if (id) await activateSweepModel(id);
+      else await deactivateSweepModels();
+      setModels((ms) => ms?.map((m) => ({ ...m, active: m.id === id })) ?? ms);
+      toast.success(id ? 'Live model set' : 'Back to the server default model', {
+        description: live ? 'This game keeps its current model. It loads from the next game or preview.' : 'It loads when the game or a preview starts.',
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not change the model');
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <section className="panel detector-pick" aria-label="Live detector model">
+      <label htmlFor="detector-pick">
+        <b>Live model</b>
+        <span className="muted">
+          {live
+            ? 'Applies from the next game or preview. Use Next game to switch now.'
+            : 'Loads when the game or a calibration preview starts.'}
+        </span>
+      </label>
+      <select id="detector-pick" value={active} disabled={!models || saving} onChange={(e) => choose(e.target.value)}>
+        <option value="">Server default</option>
+        {models?.map((m) => (
+          <option key={m.id} value={m.id} disabled={!m.weights_found}>
+            {m.name}
+            {m.weights_found ? '' : ' (weights not on server)'}
+          </option>
+        ))}
+      </select>
+    </section>
+  );
+}
+
 function ReportCard({ gameId, end, report }: { gameId: string; end: GameEnd; report: AnalysisReport }) {
   if (report.error) {
     return (
@@ -342,6 +394,7 @@ export default function DevGamePage() {
       )}
 
       {(game.status === 'live' || game.status === 'scheduled') && <CalibrationStrip game={game} onChange={setGame} />}
+      {(game.status === 'live' || game.status === 'scheduled') && <DetectorPicker live={game.status === 'live'} />}
       {game.status === 'completed' && game.uploaded && <FrameCalibrationStrip game={game} />}
 
       {game.status === 'live' && (

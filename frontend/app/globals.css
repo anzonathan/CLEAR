@@ -2093,6 +2093,13 @@ body { background: var(--paper); }
 .ann-use-target select { flex: 1 1 140px; min-height: 32px; border: 1px solid var(--border); border-radius: 8px; background: var(--white); padding: 0 8px; font: 500 12px 'DM Sans'; color: var(--text); }
 .ann-applied { list-style: none; margin: 0; padding: 0; font: 11px ui-monospace, Menlo, monospace; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
 
+/* Live detector model picker on the dev game page */
+.detector-pick { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
+.detector-pick label { display: flex; flex-direction: column; gap: 2px; }
+.detector-pick label b { font-size: 13px; }
+.detector-pick label span { font-size: 12px; }
+.detector-pick select { flex: 0 1 320px; min-width: 0; min-height: 36px; border: 1px solid var(--border); border-radius: 8px; background: var(--white); padding: 0 10px; font: 500 13px 'DM Sans'; color: var(--text); }
+
 /* Recording preview / Replay tabs on the dev game page */
 .rec-tabs { display: grid; gap: 10px; }
 .rec-tabs-bar { justify-self: start; }

@@ -112,11 +112,28 @@ def release_end(game, user, save=True):
     return game
 
 
+# The server's own detector weights, kept so turning the sweep's live model off restores them.
+_DEFAULT_YOLO_WEIGHTS = os.environ.get('CLEAR_YOLO_WEIGHTS')
+
+
 def apply_detector_settings():
-    """Runtimes read CLEAR_YOLO_IMGSZ when they start; set it from the dev settings first."""
+    """Runtimes read CLEAR_YOLO_IMGSZ and CLEAR_YOLO_WEIGHTS when they start; set them first.
+
+    Input size comes from the dev stream settings. Weights come from the model marked
+    "used in live games" on the Sweep page (apps.experiments), else the server default.
+    """
+    from apps.experiments.services import active_detector
+
     from .models import StreamSettings
 
     os.environ['CLEAR_YOLO_IMGSZ'] = str(StreamSettings.load().yolo_imgsz)
+    active = active_detector()
+    if active is not None:
+        os.environ['CLEAR_YOLO_WEIGHTS'] = active[0]
+    elif _DEFAULT_YOLO_WEIGHTS is None:
+        os.environ.pop('CLEAR_YOLO_WEIGHTS', None)
+    else:
+        os.environ['CLEAR_YOLO_WEIGHTS'] = _DEFAULT_YOLO_WEIGHTS
 
 
 def accept_invite(game, user):

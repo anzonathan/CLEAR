@@ -79,6 +79,15 @@ export default function DevLayout({ children }: { children: React.ReactNode }) {
             </svg>
             Cycles
           </Link>
+          <Link href="/dev/sweep" className={pathname.startsWith('/dev/sweep') ? 'active' : ''}>
+            <svg className="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 20V10" />
+              <path d="M10 20V4" />
+              <path d="M16 20v-7" />
+              <path d="M22 20H2" />
+            </svg>
+            Volume sweep
+          </Link>
           <Link href="/dev/streaming" className={pathname.startsWith('/dev/streaming') ? 'active' : ''}>
             <svg className="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M5 12.55a11 11 0 0 1 14.08 0" />

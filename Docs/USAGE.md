@@ -139,6 +139,41 @@ To label in Roboflow, upload the `roboflow/` folder from the ZIP as a YOLO datas
 
 Exports run one at a time. An export that was running when the server restarted shows as failed: start it again.
 
+### Volume sweep (`/dev/sweep`)
+
+A notebook-style page for testing how training volume, capture quality and model choice change results. Each cell has prose, output and a comment box.
+
+1. **Data registry.** **Import recordings** adds one batch per recorded clip (each end and each trimmed segment), with its capture quality and the player frames marked done in Annotate. New clips start as *unassigned*: put each in train, val, test or unseen test. Keep all clips of one game in one split. The page warns when a game sits in train and in an evaluation split. Type in ball frames and bounces, and add TrackNet or Roboflow sets by hand. Tick rows to add a label (for example `dusk` or `court-2`) or move many batches to a split at once.
+2. **Choose training data.** Filter train batches by source, capture, phone holder and labels. A batch must carry every label you pick. Pick a pretrained base model, then create the experiment. It keeps the pool size from that moment.
+3. **Results.** Each experiment has runs at 10, 25, 50, 75 and 100% of its pool, plus a 0% row: the base model's score before fine-tuning. Type numbers into the grid, paste a metrics JSON, or record them on the server:
+
+   ```bash
+   python manage.py sweep_result --experiment "UCU 1080p60 v2" --fraction 50 --split unseen \
+       --json ../results/eval/evaluation_metrics.json
+   python manage.py sweep_result --experiment "UCU 1080p60 v2" --fraction 50 --split run --set train_min=42 --set fps=28
+   ```
+
+   Keys from `scripts/evaluate.py` (`ball_f1_5px`, `median_bounce_error_cm`, `call_agreement_pct`) and `scripts/eval_players_mot.py` (`mota`, `idf1`) are understood.
+4. **Requirement cells** chart ball, player, bounce and cost metrics against volume, one line per experiment, with the target dashed.
+5. **Models.** Register pretrained weights (scored as they are) and fine-tuned weights (linked to the run that made them). The benchmark compares each fine-tuned model with its base, metric by metric. **Use in live games** swaps the detector weights from the next game or preview that starts; **Use default** goes back to `CLEAR_YOLO_WEIGHTS`. The weights file must already be on the server.
+
+Downloads are separate files: **Notebook (.ipynb)**, **Results CSV**, **Batches CSV** and **Models CSV**. Put the CSVs next to the notebook and run it.
+
+### Training (`/dev/sweep/training`)
+
+Fine-tune on the server GPU and get the sweep's numbers without leaving the browser.
+
+1. **Add data.** Recorded clips come in through **Import recordings** in the Notebook tab. Their player boxes come from Annotate (frames marked done). Public sets go in here: upload a ZIP of a Roboflow YOLO export or a TrackNet folder (`Label.csv` beside the frames), or paste an https link for files over 100 MB. Ball and player classes are matched by name. TrackNet balls become 16 px boxes.
+2. **Start a sweep.** Pick an experiment that has a pretrained base model, what to train (players, ball, or both), the fractions and the epochs. Only batches that label every trained class are used, so a clip with player boxes only never teaches the model that its ball is background. Training needs at least one labelled batch in val.
+3. **Watch it.** Each job shows its step, epoch, val mAP50 and loss curves, and the log. **Stop** ends it; **Resume** continues from the last finished epoch.
+4. **Results.** The pretrained base is scored first (the 0% row). Each fraction then trains twice, first with a frozen backbone and then the full network. The result is scored on val, test and unseen. Scores go into the Notebook grid with train time, FPS and model size. The weights are registered as a fine-tuned model linked to their base, so the benchmark updates by itself.
+
+The GPU is shared with live games. A job **pauses on its own** while a game, calibration preview or camera is live, and resumes when it ends. After a server restart, open the Training tab to restart the job.
+
+Scored automatically: ball F1, precision and recall within 5 px; ball and player mAP50; FPS; size; train time. MOTA and IDF1 (`scripts/eval_players_mot.py`) and bounce error need full video runs, so record them with `sweep_result`.
+
+Files live under `<data dir>/sweep/`: `sets/` holds public datasets and `jobs/<id>/` holds datasets, runs, weights and the log.
+
 ### Streaming (`/dev/streaming`)
 
 This page controls how phones send video. Changes reach running phones within a few seconds, without restarting their cameras.

@@ -1557,3 +1557,296 @@ export function cycleReportUrl(cycles: string[], output: 'md' | 'csv', games?: s
   q.set('output', output);
   return `/api/dev/cycles/report/?${q}`;
 }
+
+// Training-volume sweep (dev): data batches, experiments, results, comments, exports
+export interface SweepOption {
+  value: string;
+  label: string;
+}
+export interface SweepMetric {
+  key: string;
+  group: 'ball' | 'player' | 'bounce' | 'cost';
+  label: string;
+  unit?: string;
+  max?: number;
+  target?: number;
+  dir?: 'min' | 'max';
+}
+export interface SweepGroup {
+  group: SweepMetric['group'];
+  title: string;
+  lead: string;
+  charts: string[];
+}
+export interface SweepMeta {
+  sources: SweepOption[];
+  captures: SweepOption[];
+  holders: SweepOption[];
+  splits: SweepOption[];
+  eval_splits: string[];
+  fractions: number[];
+  metrics: SweepMetric[];
+  groups: SweepGroup[];
+  note_keys: string[];
+}
+export interface SweepBatch {
+  id: string;
+  name: string;
+  source: string;
+  capture: string;
+  holder: string;
+  split: string;
+  labels: string[];
+  sessions: number | null;
+  ball_frames: number | null;
+  player_frames: number | null;
+  bounces: number | null;
+  notes: string;
+  clip_ref: { game_id: string; end: string; segment_id: string | null } | null;
+  imported: boolean;
+  labelled: string[];
+  set_status: '' | 'downloading' | 'processing' | 'ready' | 'failed';
+  set_error: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface SweepLeak {
+  game_id: string;
+  splits: string[];
+  batches: string[];
+}
+export interface SweepFilter {
+  source: string[];
+  capture: string[];
+  holder: string[];
+  labels: string[];
+}
+export interface SweepPool {
+  batches: number;
+  sessions: number;
+  ball: number;
+  player: number;
+  bounces: number;
+}
+export type SweepValues = Record<string, number>;
+export interface SweepRun {
+  fraction: number;
+  frames: { ball: number; player: number; bounces: number };
+  metrics: Record<string, SweepValues>;
+  updated_at: string;
+}
+export interface SweepExperiment {
+  id: string;
+  name: string;
+  model: string;
+  filter: SweepFilter;
+  pool: SweepPool;
+  pool_now: SweepPool | null;
+  pool_batch_ids: string[];
+  base_model: { id: string; name: string; metrics: Record<string, SweepValues> } | null;
+  runs: SweepRun[];
+  created_at: string;
+}
+
+export function getSweepMeta() {
+  return request<SweepMeta>('/api/dev/sweep/meta/');
+}
+export function getSweepBatches() {
+  return request<{ batches: SweepBatch[]; leaks: SweepLeak[] }>('/api/dev/sweep/batches/');
+}
+export function createSweepBatch(body: Partial<SweepBatch>) {
+  return request<SweepBatch>('/api/dev/sweep/batches/', { method: 'POST', body: JSON.stringify(body) });
+}
+export function updateSweepBatch(id: string, body: Partial<SweepBatch>) {
+  return request<SweepBatch>(`/api/dev/sweep/batches/${id}/`, { method: 'PATCH', body: JSON.stringify(body) });
+}
+export function deleteSweepBatch(id: string) {
+  return request<void>(`/api/dev/sweep/batches/${id}/`, { method: 'DELETE' });
+}
+export function importSweepClips() {
+  return request<{ created: number; updated: number; clips: number }>('/api/dev/sweep/batches/import/', { method: 'POST' });
+}
+export function labelSweepBatches(ids: string[], label: string, remove = false) {
+  return request<{ changed: number }>('/api/dev/sweep/batches/label/', {
+    method: 'POST',
+    body: JSON.stringify({ ids, label, remove }),
+  });
+}
+export function getSweepExperiments() {
+  return request<SweepExperiment[]>('/api/dev/sweep/experiments/');
+}
+export function createSweepExperiment(body: { name: string; model: string; filter: SweepFilter; base_model?: string | null }) {
+  return request<SweepExperiment>('/api/dev/sweep/experiments/', { method: 'POST', body: JSON.stringify(body) });
+}
+export function deleteSweepExperiment(id: string) {
+  return request<void>(`/api/dev/sweep/experiments/${id}/`, { method: 'DELETE' });
+}
+export function setSweepResults(id: string, fraction: number, split: string, metrics: Record<string, unknown>) {
+  return request<{ saved: string[]; ignored: string[]; run: SweepRun }>(`/api/dev/sweep/experiments/${id}/results/`, {
+    method: 'POST',
+    body: JSON.stringify({ fraction, split, metrics }),
+  });
+}
+export function getSweepNotes() {
+  return request<Record<string, string>>('/api/dev/sweep/notes/');
+}
+export function saveSweepNote(key: string, text: string) {
+  return request<{ key: string; text: string }>(`/api/dev/sweep/notes/${key}/`, {
+    method: 'PUT',
+    body: JSON.stringify({ text }),
+  });
+}
+export interface SweepModel {
+  id: string;
+  name: string;
+  kind: 'pretrained' | 'finetuned';
+  weights: string;
+  weights_found: boolean;
+  imgsz: number;
+  notes: string;
+  active: boolean;
+  base: { id: string; name: string } | null;
+  experiment: { id: string; name: string } | null;
+  fraction: number | null;
+  metrics: Record<string, SweepValues>;
+  metrics_source: 'run' | 'own';
+  created_at: string;
+}
+export interface SweepBenchRow {
+  model_id: string;
+  model: string;
+  base_id: string;
+  base: string;
+  split: string;
+  metric: string;
+  pretrained: number | null;
+  finetuned: number | null;
+  delta: number | null;
+  pretrained_pass: boolean | null;
+  finetuned_pass: boolean | null;
+}
+export interface SweepModelBody {
+  name?: string;
+  kind?: 'pretrained' | 'finetuned';
+  weights?: string;
+  imgsz?: number;
+  base?: string | null;
+  experiment?: string | null;
+  fraction?: number | null;
+  notes?: string;
+}
+export function getSweepModels() {
+  return request<{ models: SweepModel[]; benchmark: SweepBenchRow[] }>('/api/dev/sweep/models/');
+}
+export function createSweepModel(body: SweepModelBody) {
+  return request<SweepModel>('/api/dev/sweep/models/', { method: 'POST', body: JSON.stringify(body) });
+}
+export function deleteSweepModel(id: string) {
+  return request<void>(`/api/dev/sweep/models/${id}/`, { method: 'DELETE' });
+}
+export function activateSweepModel(id: string) {
+  return request<SweepModel>(`/api/dev/sweep/models/${id}/activate/`, { method: 'POST' });
+}
+export function deactivateSweepModels() {
+  return request<{ active: null }>('/api/dev/sweep/models/deactivate/', { method: 'POST' });
+}
+export function setSweepModelResults(id: string, split: string, metrics: Record<string, unknown>) {
+  return request<{ saved: string[]; ignored: string[]; model: SweepModel }>(`/api/dev/sweep/models/${id}/results/`, {
+    method: 'POST',
+    body: JSON.stringify({ split, metrics }),
+  });
+}
+export function sweepExportUrl(kind: 'notebook' | 'results' | 'batches' | 'models') {
+  return `${API_URL}/api/dev/sweep/export/${kind}/`;
+}
+
+// Training tab
+export type TrainTarget = 'player' | 'ball' | 'both';
+export interface TrainParams {
+  target: TrainTarget;
+  fractions: number[];
+  epochs_frozen: number;
+  epochs_full: number;
+  freeze: number;
+  imgsz: number | null;
+  batch: number;
+  patience: number;
+  seed: number;
+  f1_px: number;
+  rescore_base: boolean;
+}
+export interface TrainEpoch {
+  epoch: number;
+  phase: 's1' | 's2';
+  box_loss: number | null;
+  cls_loss: number | null;
+  map50: number | null;
+  precision: number | null;
+  recall: number | null;
+}
+export interface TrainJob {
+  id: string;
+  experiment: { id: string; name: string; base_model: string | null };
+  params: TrainParams;
+  status: 'queued' | 'running' | 'paused' | 'stopped' | 'done' | 'failed';
+  message: string;
+  error: string;
+  current: { step?: string; fraction?: number; phase?: string; epoch?: number; epochs?: number };
+  steps_done: number;
+  steps_total: number;
+  counts: (Record<string, number> & { skipped_batches?: string[] }) | null;
+  stop_requested: boolean;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  history?: Record<string, TrainEpoch[]>;
+  steps?: string[];
+  log?: string[];
+}
+export function getTrainingJobs() {
+  return request<{ jobs: TrainJob[]; gpu_busy: string }>('/api/dev/sweep/training/');
+}
+export function getTrainingJob(id: string) {
+  return request<TrainJob>(`/api/dev/sweep/training/${id}/`);
+}
+export function startTraining(experiment: string, params: Partial<TrainParams>) {
+  return request<TrainJob>('/api/dev/sweep/training/', { method: 'POST', body: JSON.stringify({ experiment, params }) });
+}
+export function stopTraining(id: string) {
+  return request<TrainJob>(`/api/dev/sweep/training/${id}/stop/`, { method: 'POST' });
+}
+export function resumeTraining(id: string) {
+  return request<TrainJob>(`/api/dev/sweep/training/${id}/resume/`, { method: 'POST' });
+}
+export function deleteTraining(id: string) {
+  return request<void>(`/api/dev/sweep/training/${id}/`, { method: 'DELETE' });
+}
+export function importSweepSetUrl(body: { url: string; name?: string; source: string; split: string }) {
+  return request<SweepBatch>('/api/dev/sweep/sets/', { method: 'POST', body: JSON.stringify(body) });
+}
+/** Multipart upload with progress (fetch has no upload progress). */
+export async function uploadSweepSet(form: FormData, onProgress: (pct: number) => void): Promise<SweepBatch> {
+  const csrf = await ensureCsrfToken();
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${API_URL}/api/dev/sweep/sets/`);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-CSRFToken', csrf);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+    };
+    xhr.onload = () => {
+      let data: { error?: string; detail?: string } & Partial<SweepBatch> = {};
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        /* not JSON, e.g. a proxy size error */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data as SweepBatch);
+      else if (xhr.status === 413) reject(new Error('The file is too large for upload. Use a download URL instead.'));
+      else reject(new Error(data.error || data.detail || `Upload failed (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('Upload failed: the connection dropped.'));
+    xhr.send(form);
+  });
+}

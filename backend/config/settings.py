@@ -38,6 +38,7 @@ INSTALLED_APPS = [
     'apps.live',
     'apps.field',
     'apps.games',
+    'apps.experiments',
 ]
 
 MIDDLEWARE = [

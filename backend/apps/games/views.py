@@ -769,3 +769,71 @@ class ExportShareDownloadView(APIView):
         resp['Cache-Control'] = 'private, no-store'
         resp['X-Robots-Tag'] = 'noindex'
         return resp
+
+
+# ------------------------------------------------------------------ improvement cycles
+def _cycles_data_dir():
+    manager = services.require_manager()
+    return manager.data_dir
+
+
+class CycleListView(APIView):
+    """Every code version that has analysed something, with its run count (``src.cycles``)."""
+
+    permission_classes = [IsAuthenticated, IsAdminOrDeveloper]
+
+    def get(self, request):
+        from src.cycles import list_cycles
+        from src.stages import code_version
+
+        return Response({'current': code_version(), 'cycles': list_cycles(_cycles_data_dir())})
+
+
+class CycleDetailView(APIView):
+    """GET: the cycle's runs with full per-stage figures. PATCH ``{label, notes}``."""
+
+    permission_classes = [IsAuthenticated, IsAdminOrDeveloper]
+
+    def get(self, request, cycle_id):
+        from src.cycles import list_cycles, runs
+
+        meta = next((c for c in list_cycles(_cycles_data_dir()) if c['id'] == cycle_id), None)
+        if meta is None:
+            raise Http404
+        return Response({'cycle': meta, 'runs': runs(_cycles_data_dir(), cycle_id)})
+
+    def patch(self, request, cycle_id):
+        from src.cycles import update_cycle
+
+        body = request.data if isinstance(request.data, dict) else {}
+        try:
+            return Response(update_cycle(_cycles_data_dir(), cycle_id, body.get('label'), body.get('notes')))
+        except KeyError:
+            raise Http404
+
+
+class CycleReportView(APIView):
+    """Comparison table across cycles for the write-up.
+
+    ``?cycles=a,b`` (default: all, oldest first), ``?games=g1,g2`` to compare on the same
+    games only, ``?output=json|md|csv``.
+    """
+
+    permission_classes = [IsAuthenticated, IsAdminOrDeveloper]
+
+    def get(self, request):
+        from src.cycles import report, to_csv, to_markdown
+
+        split = lambda v: [x for x in (v or '').split(',') if x]  # noqa: E731
+        rep = report(_cycles_data_dir(), split(request.query_params.get('cycles')) or None,
+                     split(request.query_params.get('games')) or None)
+        fmt = request.query_params.get('output', 'json')  # 'format' is taken by DRF
+        if fmt == 'md':
+            resp = HttpResponse(to_markdown(rep), content_type='text/markdown; charset=utf-8')
+            resp['Content-Disposition'] = 'attachment; filename="clear-cycles.md"'
+            return resp
+        if fmt == 'csv':
+            resp = HttpResponse(to_csv(rep), content_type='text/csv; charset=utf-8')
+            resp['Content-Disposition'] = 'attachment; filename="clear-cycles.csv"'
+            return resp
+        return Response(rep)

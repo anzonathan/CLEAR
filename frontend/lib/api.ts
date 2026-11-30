@@ -1246,6 +1246,23 @@ export interface PersonStats {
   };
   strokes: { forehand: number; backhand: number; overhead: number; two_handed_backhand: number; total: number };
   points: { won: number; played: number };
+  /** Serves judged against the service box (experimental). Missing on stats computed before serves existed. */
+  serve?: {
+    judged: number;
+    first: number;
+    first_in: number;
+    first_in_pct: number | null;
+    second: number;
+    second_in: number;
+    second_in_pct: number | null;
+    double_faults: number;
+    uncertain: number;
+    deuce: number;
+    ad: number;
+    avg_between_points_s: number | null;
+    over_shot_clock: number;
+    fastest_in_kmh: number | null;
+  };
 }
 
 export interface GameStats {
@@ -1294,6 +1311,27 @@ export interface ReplayData {
   }[];
   strokes: { frame: number; slot: 1 | 2; stroke: string; two_handed: boolean; x: number | null; y: number | null; confidence: number | null }[];
   points: { frame: number; winner_slot: 1 | 2; reason: string; score: string }[];
+  serves?: ReplayServe[];
+}
+
+export interface ReplayServe {
+  frame: number;
+  slot: 1 | 2;
+  number: 1 | 2;
+  side: 'deuce' | 'ad';
+  status: 'in' | 'fault' | 'let' | 'uncertain';
+  reason: string;
+  /** service_far_left | service_far_right | service_near_left | service_near_right */
+  box: string;
+  bounce_frame: number | null;
+  bx: number | null;
+  by: number | null;
+  margin_cm: number | null;
+  speed_kmh: number | null;
+  double_fault: boolean;
+  since_point_end_s: number | null;
+  since_first_serve_s: number | null;
+  over_clock: boolean;
 }
 
 export async function getReplayIndex(scope: ReplayScope, id: string) {
@@ -1402,4 +1440,57 @@ export async function applyAnnotationCalibration(id: string, target: { game_id?:
     reanalysing: boolean;
     reanalyse_error?: string;
   }>(`/api/dev/annotations/${id}/apply-calibration/`, { method: 'POST', body: JSON.stringify(target) });
+}
+
+// ------------------------------------------------------------------ improvement cycles
+export interface Cycle {
+  id: string;
+  fingerprint: string;
+  commits: string[];
+  first_seen: string;
+  last_seen: string;
+  label: string;
+  notes: string;
+  runs: number;
+}
+
+export interface CycleRun {
+  source: { game_id: string; game_title?: string; run_id: string; end?: GameEnd; camera_id?: string; label?: string };
+  recorded_at: string;
+  stages: Record<string, unknown>;
+}
+
+export interface CycleReport {
+  metrics: string[];
+  columns: { cycle: Cycle; runs: number; values: Record<string, number | null> }[];
+}
+
+export async function getCycles() {
+  return request<{ current: { commit: string | null; fingerprint: string }; cycles: Cycle[] }>('/api/dev/cycles/');
+}
+
+export async function getCycle(id: string) {
+  return request<{ cycle: Cycle; runs: CycleRun[] }>(`/api/dev/cycles/${id}/`);
+}
+
+export async function updateCycle(id: string, body: { label?: string; notes?: string }) {
+  return request<Cycle>(`/api/dev/cycles/${id}/`, { method: 'PATCH', body: JSON.stringify(body) });
+}
+
+function cycleQuery(cycles: string[], games?: string[]) {
+  const q = new URLSearchParams();
+  if (cycles.length) q.set('cycles', cycles.join(','));
+  if (games?.length) q.set('games', games.join(','));
+  return q;
+}
+
+export async function getCycleReport(cycles: string[], games?: string[]) {
+  return request<CycleReport>(`/api/dev/cycles/report/?${cycleQuery(cycles, games)}`);
+}
+
+/** Download link (same-origin, uses the session cookie) for the report as Markdown or CSV. */
+export function cycleReportUrl(cycles: string[], output: 'md' | 'csv', games?: string[]) {
+  const q = cycleQuery(cycles, games);
+  q.set('output', output);
+  return `/api/dev/cycles/report/?${q}`;
 }

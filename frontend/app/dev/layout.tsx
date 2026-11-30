@@ -72,6 +72,13 @@ export default function DevLayout({ children }: { children: React.ReactNode }) {
             </svg>
             Annotate
           </Link>
+          <Link href="/dev/cycles" className={pathname.startsWith('/dev/cycles') ? 'active' : ''}>
+            <svg className="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 3v18h18" />
+              <path d="M7 15l4-4 3 3 5-6" />
+            </svg>
+            Cycles
+          </Link>
           <Link href="/dev/streaming" className={pathname.startsWith('/dev/streaming') ? 'active' : ''}>
             <svg className="icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M5 12.55a11 11 0 0 1 14.08 0" />

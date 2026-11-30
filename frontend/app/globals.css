@@ -2110,3 +2110,25 @@ body { background: var(--paper); }
 .up-problems { margin: 0 0 12px; padding-left: 18px; }
 .up-done { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .up-done li { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+
+/* Serves on the replay timeline: a diamond under the track */
+.rp-tick.rp-serve { top: auto; bottom: -2px; height: 8px; width: 8px; margin-left: -4px; border-radius: 1px; transform: rotate(45deg); background: #9aa3a0; }
+.rp-tick.rp-serve-in { background: #3f9a48; }
+.rp-tick.rp-serve-let { background: #c9a227; }
+.rp-tick.rp-serve-fault { background: var(--error); }
+
+/* Improvement cycles (/dev/cycles) */
+.cy-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.cy-item { border: 1px solid var(--line, rgba(0,0,0,.12)); border-radius: 10px; padding: 12px; display: grid; gap: 8px; }
+.cy-item.on { border-color: var(--primary); }
+.cy-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.cy-edit { display: flex; flex-wrap: wrap; gap: 8px; }
+.cy-edit input { flex: 1 1 200px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line, rgba(0,0,0,.18)); border-radius: 8px; font: inherit; background: transparent; color: inherit; }
+.cy-cmp-head { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; }
+.cy-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cy-actions .btn.disabled { opacity: .5; pointer-events: none; }
+.cy-scroll, .cy-runs { overflow-x: auto; }
+.cy-table { border-collapse: collapse; width: 100%; font-size: .9rem; font-variant-numeric: tabular-nums; }
+.cy-table th, .cy-table td { padding: 6px 10px; border-bottom: 1px solid var(--line, rgba(0,0,0,.08)); text-align: right; white-space: nowrap; }
+.cy-table th:first-child, .cy-table td:first-child { text-align: left; }
+.cy-table thead th { font-weight: 600; }

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import json
+import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Literal, Optional, Tuple
 import cv2
@@ -26,6 +28,8 @@ from src.score.score_engine import TennisScoreEngine
 from src.track.ball_tracker import BallState, KalmanBallTracker
 from src.track.player_tracker import PlayerTracker
 from src.strokes.stroke_detector import StrokeDetector, stroke_summary
+from src.serve.serve_detector import detect_serves
+from src.stages import build_stages
 
 
 TRACK_BALL_FIELDS = (
@@ -102,6 +106,14 @@ class ClearPipeline:
         # Pose-based stroke analysis; only active inside run_video (offline analysis).
         self.pose_estimator = None
         self.stroke_detector: Optional[StrokeDetector] = None
+        # Per-stage wall time and counters for stages.json (reset by run_video).
+        self._timing: Dict[str, float] = {}
+        self._counts: Dict[str, int] = {}
+
+    def _tick(self, stage: str, t0: float) -> float:
+        t1 = time.perf_counter()
+        self._timing[stage] = self._timing.get(stage, 0.0) + (t1 - t0)
+        return t1
 
     def process_frame(
         self,
@@ -109,21 +121,32 @@ class ClearPipeline:
         frame_idx: int,
     ) -> Tuple[np.ndarray, Optional[BallState]]:
         """Process single video frame and return annotated BGR frame + current BallState."""
+        t = time.perf_counter()
         drift_px, is_drifted = self.drift_monitor.update(frame_bgr)
         dets = self.detector.detect(frame_bgr, frame_idx=frame_idx, calibrator=self.calibrator)
+        t = self._tick("detect", t)
+        n_balls = len(dets.balls)
+        c = self._counts
+        c["ball_candidates"] = c.get("ball_candidates", 0) + n_balls
+        c["frames_with_ball"] = c.get("frames_with_ball", 0) + (n_balls > 0)
+        c["frames_multi_ball"] = c.get("frames_multi_ball", 0) + (n_balls > 1)
+        c["people"] = c.get("people", 0) + len(dets.players)
 
         ball_state = self.ball_tracker.update(
             frame_idx=frame_idx,
             candidates=dets.balls,
             calibrator=self.calibrator,
         )
+        t = self._tick("ball_track", t)
         players = self.player_tracker.update(
             frame_idx=frame_idx,
             detections=dets.players,
             calibrator=self.calibrator,
         )
         self.last_players = players
+        t = self._tick("player_track", t)
         self._update_strokes(frame_bgr, frame_idx, players)
+        t = self._tick("pose_strokes", t)
 
         new_bounce = self.bounce_judge.update(
             ball_history=self.ball_tracker.history,
@@ -136,9 +159,13 @@ class ClearPipeline:
                 court_half=new_bounce.court_half,
                 frame_idx=new_bounce.frame_idx,
             )
+            t = self._tick("bounce", t)
             self._evaluate_service_fault(new_bounce)
+        else:
+            t = self._tick("bounce", t)
 
         self._evaluate_foot_faults(frame_idx)
+        t = self._tick("faults", t)
 
         annotated = self.hud.render(
             frame_bgr=frame_bgr,
@@ -152,6 +179,7 @@ class ClearPipeline:
             drift_px=drift_px,
             is_drifted=is_drifted,
         )
+        self._tick("render", t)
         return annotated, ball_state
 
     def _load_gt(self, video_path: Path) -> None:
@@ -278,6 +306,8 @@ class ClearPipeline:
 
         self._load_gt(in_path)
         self.fault_events = []
+        self._timing = {}
+        self._counts = {}
         self._start_strokes()
 
         cap = cv2.VideoCapture(str(in_path))
@@ -314,13 +344,17 @@ class ClearPipeline:
                 break
             if max_frames is not None and processed >= max_frames:
                 break
+            t = time.perf_counter()
             ret, frame = cap.read()
             if not ret:
                 break
 
             frame = ensure_landscape(frame)
+            self._tick("decode", t)
             annotated, ball_state = self.process_frame(frame, frame_idx=frame_idx)
+            t = time.perf_counter()
             writer.write(annotated)
+            self._tick("write", t)
             track_rows.append(self._track_row(frame_idx, ball_state))
             frame_idx += 1
             processed += 1
@@ -338,6 +372,19 @@ class ClearPipeline:
             "source_frames": n_source,
             "source": in_path.name,
         }
+        serves = self._detect_serves(track_rows, report)
+        (out_path / "serves.json").write_text(json.dumps(serves, indent=2), encoding="utf-8")
+        report["stages"] = build_stages(
+            frames=processed,
+            fps=self.fps,
+            timings_s=self._timing,
+            counts=self._counts,
+            rows=track_rows,
+            report=report,
+            serves=serves,
+            serve_gt=[int(sg["f_contact"]) for sg in self._serves] if self._serves else None,
+        )
+        (out_path / "stages.json").write_text(json.dumps(report["stages"], indent=2), encoding="utf-8")
         write_tracks_csv(out_path / "tracks.csv", track_rows)
         (out_path / "bounces.json").write_text(
             json.dumps([b.to_dict() for b in self.bounce_judge.bounces], indent=2),
@@ -355,6 +402,47 @@ class ClearPipeline:
         )
         self.save_court_chart(out_path / "court_analytics.png")
         return report
+
+    # ------------------------------------------------------------------ serves
+
+    def _detect_serves(self, track_rows: List[Dict[str, object]], report: Dict[str, object]) -> dict:
+        """Find serves and judge their bounces (``src.serve``); adds the calls to the report.
+
+        With synthetic ground truth the GT serve windows keep driving the service-fault
+        events (so existing benchmarks are unchanged) and the detected serves are only
+        scored against them in stages.json.
+        """
+        try:
+            serves = detect_serves(
+                track_rows,
+                [b.to_dict() for b in self.bounce_judge.bounces],
+                getattr(self, "_strokes_list", []),
+                [asdict(s) for s in self.bounce_judge.strokes],
+                fps=self.fps,
+                court_mode=self.court_mode,
+                doubt_zone_cm=self.doubt_zone_cm,
+                reproj_uncertainty_cm=float(self.calibrator.reproj_error_cm),
+            )
+        except Exception as exc:  # serve detection is extra; never fail the run on it
+            print(f"[CLEAR] WARNING: serve detection failed ({exc}).", flush=True)
+            return {"experimental": True, "error": str(exc), "serves": [], "summary": {}}
+        if not self._serves:
+            status = {"in": "no_fault", "fault": "fault", "let": "no_fault", "uncertain": "uncertain"}
+            events = [
+                FaultEvent(
+                    fault_type="let" if s["status"] == "let" else "service_fault",
+                    status=status[s["status"]],  # type: ignore[arg-type]
+                    frame_idx=int(s["bounce_frame"] if s["bounce_frame"] is not None else s["frame"]),
+                    reason=f"Serve {s['serve_number']} ({s['side']}): {s['reason']}",
+                    confidence=float(s["confidence"]),
+                    player_id=int(s["slot"]),
+                ).to_dict()
+                for s in serves["serves"]
+            ]
+            report["fault_events"] = list(report.get("fault_events", [])) + events
+            report["service_faults"] = list(report.get("service_faults", [])) + events
+        report["serves"] = {"count": len(serves["serves"]), "summary": serves["summary"], "experimental": True}
+        return serves
 
     # ------------------------------------------------------------------ strokes
 
@@ -435,6 +523,7 @@ class ClearPipeline:
                 "method": self.calibrator.method,
                 "reproj_error_px": round(self.calibrator.reproj_error_px, 2),
                 "reproj_error_cm": round(self.calibrator.reproj_error_cm, 2),
+                "loo_error_cm": getattr(self.calibrator, "loo_error_cm", None),
                 "anchors_px": {k: list(v) for k, v in self.calibrator.anchors_px.items()},
             },
             "ball_tracking": {

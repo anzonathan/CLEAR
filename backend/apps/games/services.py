@@ -475,6 +475,22 @@ def _calibrator_for(manager, camera_id):
     return None
 
 
+def _record_cycle(manager, game, run_id, end, camera_id, report, label=None):
+    """File the run's per-stage figures under its code version (``src.cycles``). Never fails the run."""
+    stages = report.get('stages')
+    if not stages or manager is None:
+        return
+    try:
+        from src.cycles import record_run
+
+        record_run(manager.data_dir, stages, {
+            'game_id': game.id, 'game_title': game.title, 'run_id': run_id, 'end': end,
+            'camera_id': camera_id, 'label': label or f'{END_LABEL.get(end, end)} full recording',
+        })
+    except Exception:
+        log.exception('Could not record cycle stages for game %s run %s', game.id, run_id)
+
+
 def _run_full(game, manager, files, out_root):
     from src.pipeline import ClearPipeline
 
@@ -487,6 +503,7 @@ def _run_full(game, manager, files, out_root):
         end = 'end_a' if camera_id == game.camera_a_id else 'end_b'
         pipeline = ClearPipeline(calibrator=calib, court_mode=game.court_mode)
         report = pipeline.run_video(path, out_root / camera_id)
+        _record_cycle(manager, game, f'{end}_full', end, camera_id, report)
         report.pop('video_out_path', None)
         report.pop('annotated_video', None)
         results[end] = {'camera_id': camera_id, 'calibrated': calib is not None, **report}
@@ -521,6 +538,7 @@ def _run_segments(game, manager, files, segments):
             log.exception('Segment %s of game %s failed', seg['id'], game.id)
             results[seg['id']] = {**base, 'error': str(exc)}
             continue
+        _record_cycle(manager, game, seg['id'], seg['end'], camera_id, report, label=seg['label'])
         report.pop('annotated_video', None)
         results[seg['id']] = {**base, 'calibrated': calib is not None,
                               'finished_at': timezone.now().isoformat(), **report}

@@ -1017,6 +1017,29 @@ class ReplayStatsTests(TestCase):
         self.game.refresh_from_db()
         self.assertIsNone(self.game.player_stats)
 
+    def test_serves_in_replay_and_stats(self):
+        import json
+
+        run_dir = self.data_dir / 'analysis' / 'G1' / 'camA'
+        (run_dir / 'serves.json').write_text(json.dumps({'serves': [
+            # slot 1 at frame 2 is Alice (before the change), slot 1 at frame 25 is Bob
+            {'frame': 2, 'slot': 1, 'serve_number': 1, 'side': 'deuce', 'status': 'fault', 'bounce_frame': 5,
+             'bounce_xy_m': [8.0, 9.0], 'since_point_end_s': None},
+            {'frame': 8, 'slot': 1, 'serve_number': 2, 'side': 'deuce', 'status': 'in', 'speed_kmh': 140.0,
+             'since_first_serve_s': 0.6},
+            {'frame': 25, 'slot': 1, 'serve_number': 1, 'side': 'ad', 'status': 'in', 'since_point_end_s': 30.0,
+             'over_shot_clock': True},
+        ]}))
+        data = self.client.get('/api/games/G1/replay/end_a/').json()
+        self.assertEqual([s['status'] for s in data['serves']], ['fault', 'in', 'in'])
+        a, b = str(self.a.id), str(self.b.id)
+        spans = [{'from_frame': 0, 'p1': a, 'p2': b}, {'from_frame': 20, 'p1': b, 'p2': a}]
+        stats = self.client.post('/api/games/G1/replay/end_a/players/', {'spans': spans}, format='json').json()['stats']
+        sa, sb = stats['players'][a]['serve'], stats['players'][b]['serve']
+        self.assertEqual((sa['first'], sa['first_in'], sa['second'], sa['second_in']), (1, 0, 1, 1))
+        self.assertEqual(sa['fastest_in_kmh'], 140.0)
+        self.assertEqual((sb['first_in_pct'], sb['ad'], sb['over_shot_clock'], sb['avg_between_points_s']), (100.0, 1, 1, 30.0))
+
     def test_assignment_validation(self):
         a = str(self.a.id)
         bad = [{'from_frame': 0, 'p1': a, 'p2': a}]
@@ -1431,3 +1454,50 @@ class UploadGameTests(TestCase):
         self.assertAlmostEqual(state['suggested']['offset_s'], 0.35, places=3)
         self.assertEqual(state['ends']['end_a']['measured_fps'], 10.0)
         self.assertFalse(state['uploaded'])
+
+
+class CycleTests(TestCase):
+    """Per-stage run figures are filed per code version and compared in a report."""
+
+    def setUp(self):
+        import tempfile
+
+        from django.contrib.auth import get_user_model
+
+        self.tmp = tempfile.mkdtemp()
+        User = get_user_model()
+        self.dev = User.objects.create_user(email='cyc-dev@example.com', password='pw-12345678', name='Dev', role='developer')
+        self.client.force_login(self.dev)
+
+    def _stages(self, fp, bounces, coverage):
+        return {'code': {'fingerprint': fp, 'commit': 'abc1234def'}, 'seconds_of_video': 60.0,
+                'bounces': {'total': bounces}, 'ball_tracking': {'coverage_pct': coverage},
+                'serves': {'serves': 4, 'first_in_pct': 50.0}}
+
+    def test_record_list_label_and_report(self):
+        from unittest import mock
+
+        from src.cycles import record_run
+
+        record_run(self.tmp, self._stages('aaa', 10, 40.0), {'game_id': 'g1', 'run_id': 'end_a_full'})
+        record_run(self.tmp, self._stages('aaa', 14, 60.0), {'game_id': 'g2', 'run_id': 'end_a_full'})
+        record_run(self.tmp, self._stages('bbb', 20, 80.0), {'game_id': 'g1', 'run_id': 'end_a_full'})
+        manager = mock.Mock(data_dir=self.tmp)
+        with mock.patch('apps.games.services.require_manager', return_value=manager):
+            r = self.client.get('/api/dev/cycles/')
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual([c['runs'] for c in r.json()['cycles']], [2, 1])
+            r = self.client.patch('/api/dev/cycles/bbb/', {'label': 'court mask'}, content_type='application/json')
+            self.assertEqual(r.json()['label'], 'court mask')
+            rep = self.client.get('/api/dev/cycles/report/?cycles=aaa,bbb').json()
+            vals = [c['values'] for c in rep['columns']]
+            self.assertEqual([v['Bounces'] for v in vals], [24.0, 20.0])
+            self.assertEqual([v['Ball coverage %'] for v in vals], [50.0, 80.0])
+            same = self.client.get('/api/dev/cycles/report/?games=g1').json()
+            self.assertEqual([c['values']['Bounces'] for c in same['columns']], [10.0, 20.0])
+            md = self.client.get('/api/dev/cycles/report/?output=md').content.decode()
+            self.assertIn('| Bounces | 24 | 20 |', md)
+            self.assertIn('court mask (abc1234)', md)
+            self.assertEqual(self.client.get('/api/dev/cycles/zzz/').status_code, 404)
+            self.client.logout()
+            self.assertIn(self.client.get('/api/dev/cycles/').status_code, (401, 403))

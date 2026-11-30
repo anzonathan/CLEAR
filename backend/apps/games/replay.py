@@ -34,7 +34,7 @@ RUN_KEY_RE = re.compile(r'^(end_a|end_b|seg-[A-Za-z0-9_-]{1,32})$')
 MAX_SPANS = 200
 COURT_W, COURT_L = 10.97, 23.77
 CACHE_NAME = 'replay.json'
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 # ------------------------------------------------------------------ runs
@@ -112,7 +112,7 @@ def replay_data(run):
     folder = Path(run['dir'])
     tracks = folder / 'tracks.csv'
     cache = folder / CACHE_NAME
-    sources = [tracks, folder / 'bounces.json', folder / 'strokes.json', folder / 'summary.json']
+    sources = [tracks, folder / 'bounces.json', folder / 'strokes.json', folder / 'summary.json', folder / 'serves.json']
     newest = max(p.stat().st_mtime for p in sources if p.exists())
     if cache.exists() and cache.stat().st_mtime >= newest:
         data = _read_json(cache, None)
@@ -155,6 +155,21 @@ def replay_data(run):
         for s in _read_json(folder / 'strokes.json', [])
         if s.get('frame') is not None and s.get('player_id') in (1, 2)
     ]
+    serves = [
+        {
+            'frame': int(s['frame']), 'slot': int(s['slot']), 'number': int(s.get('serve_number') or 1),
+            'side': s.get('side'), 'status': s.get('status'), 'reason': s.get('reason'),
+            'box': s.get('target_box'), 'bounce_frame': s.get('bounce_frame'),
+            'bx': _num((s.get('bounce_xy_m') or [None, None])[0]), 'by': _num((s.get('bounce_xy_m') or [None, None])[1]),
+            'margin_cm': _num(s.get('margin_cm'), 1), 'speed_kmh': _num(s.get('speed_kmh'), 1),
+            'double_fault': bool(s.get('double_fault')),
+            'since_point_end_s': _num(s.get('since_point_end_s'), 1),
+            'since_first_serve_s': _num(s.get('since_first_serve_s'), 1),
+            'over_clock': bool(s.get('over_shot_clock')),
+        }
+        for s in (_read_json(folder / 'serves.json', {}) or {}).get('serves', [])
+        if s.get('frame') is not None and s.get('slot') in (1, 2)
+    ]
     points = [
         {'frame': int(e['frame_idx']), 'winner_slot': e.get('winner_id'), 'reason': e.get('reason'), 'score': e.get('score_after')}
         for e in ((summary.get('score') or {}).get('events') or [])
@@ -168,6 +183,7 @@ def replay_data(run):
         'tracks': cols,
         'bounces': bounces,
         'strokes': strokes,
+        'serves': serves,
         'points': points,
     }
     try:
@@ -283,7 +299,9 @@ def compute_stats(game):
     acc = {
         uid: {'frames': [], 'xy': [], 'shots': [], 'out': 0, 'in': 0, 'doubt': 0,
               'strokes': {'forehand': 0, 'backhand': 0, 'overhead': 0, 'two_handed_backhand': 0},
-              'won': 0}
+              'won': 0,
+              'serve': {'first': 0, 'first_in': 0, 'second': 0, 'second_in': 0, 'double_faults': 0,
+                        'uncertain': 0, 'deuce': 0, 'ad': 0, 'gaps': [], 'over_clock': 0, 'speeds': []}}
         for uid in users
     }
     total_points = 0
@@ -322,6 +340,27 @@ def compute_stats(game):
                 acc[uid]['strokes'][s['stroke']] += 1
                 if s['stroke'] == 'backhand' and s['two_handed']:
                     acc[uid]['strokes']['two_handed_backhand'] += 1
+        for sv in data.get('serves', []):
+            uid = _person_at(spans, sv['frame'], sv['slot'])
+            if uid not in acc:
+                continue
+            a = acc[uid]['serve']
+            if sv['side'] in ('deuce', 'ad'):
+                a[sv['side']] += 1
+            if sv['status'] == 'uncertain':
+                a['uncertain'] += 1
+            elif sv['number'] == 2:
+                a['second'] += 1
+                a['second_in'] += int(sv['status'] in ('in', 'let'))
+            else:
+                a['first'] += 1
+                a['first_in'] += int(sv['status'] in ('in', 'let'))
+            a['double_faults'] += int(sv['double_fault'])
+            if sv['since_point_end_s'] is not None:
+                a['gaps'].append(sv['since_point_end_s'])
+            a['over_clock'] += int(sv['over_clock'])
+            if sv['status'] == 'in' and sv['speed_kmh']:
+                a['speeds'].append(sv['speed_kmh'])
         for p in data['points']:
             total_points += 1
             uid = _person_at(spans, p['frame'], p['winner_slot'])
@@ -349,6 +388,7 @@ def compute_stats(game):
             },
             'strokes': {**a['strokes'], 'total': sum(v for k, v in a['strokes'].items() if k != 'two_handed_backhand')},
             'points': {'won': a['won'], 'played': total_points},
+            'serve': _serve_stats(a['serve']),
         }
     return {
         'end': end,
@@ -357,6 +397,21 @@ def compute_stats(game):
         'run_labels': [r['label'] for r in runs],
         'computed_at': timezone.now().isoformat(),
         'players': players,
+    }
+
+
+def _serve_stats(a):
+    pct = lambda n, d: round(100.0 * n / d, 1) if d else None  # noqa: E731
+    gaps = a['gaps']
+    return {
+        'judged': a['first'] + a['second'],
+        'first': a['first'], 'first_in': a['first_in'], 'first_in_pct': pct(a['first_in'], a['first']),
+        'second': a['second'], 'second_in': a['second_in'], 'second_in_pct': pct(a['second_in'], a['second']),
+        'double_faults': a['double_faults'], 'uncertain': a['uncertain'],
+        'deuce': a['deuce'], 'ad': a['ad'],
+        'avg_between_points_s': round(sum(gaps) / len(gaps), 1) if gaps else None,
+        'over_shot_clock': a['over_clock'],
+        'fastest_in_kmh': max(a['speeds']) if a['speeds'] else None,
     }
 
 

@@ -25,6 +25,7 @@ import {
   ReplayData,
   ReplayIndex,
   ReplayScope,
+  ReplayServe,
 } from '@/lib/api';
 
 const W = 10.97;
@@ -38,13 +39,14 @@ const IN_COLOR = '#6cc070';
 const OUT_COLOR = '#e35b5b';
 const BALL_COLOR = '#e8f25a';
 
-type Layer = 'ball' | 'ballTrail' | 'players' | 'playerTrails' | 'bounces' | 'strokes' | 'heatmap';
+type Layer = 'ball' | 'ballTrail' | 'players' | 'playerTrails' | 'bounces' | 'serves' | 'strokes' | 'heatmap';
 const LAYERS: { key: Layer; label: string }[] = [
   { key: 'ball', label: 'Ball' },
   { key: 'ballTrail', label: 'Ball trail' },
   { key: 'players', label: 'Players' },
   { key: 'playerTrails', label: 'Player trails' },
   { key: 'bounces', label: 'Bounces & calls' },
+  { key: 'serves', label: 'Serves' },
   { key: 'strokes', label: 'Strokes' },
   { key: 'heatmap', label: 'Heatmap' },
 ];
@@ -54,10 +56,29 @@ const DEFAULT_LAYERS: Record<Layer, boolean> = {
   players: true,
   playerTrails: false,
   bounces: true,
+  serves: true,
   strokes: false,
   heatmap: false,
 };
 const SPEEDS = [0.25, 0.5, 1, 2];
+const SHOT_CLOCK_S = 25;
+const SERVE_COLOR = { in: IN_COLOR, let: '#e3c35b', fault: OUT_COLOR, uncertain: '#9aa3a0' } as const;
+const SERVE_WORD = { in: 'IN', let: 'LET', fault: 'FAULT', uncertain: 'not seen' } as const;
+
+/** Court rectangle (x0, y0, x1, y1 in metres) of a singles service box. */
+function serviceBox(box: string): [number, number, number, number] | null {
+  const alley = 1.37;
+  const cx = W / 2;
+  const far = box.startsWith('service_far');
+  const left = box.endsWith('_left');
+  const [x0, x1] = left ? [alley, cx] : [cx, W - alley];
+  const [y0, y1] = far ? [NET - SVC, NET] : [NET, NET + SVC];
+  return box.startsWith('service_') ? [x0, y0, x1, y1] : null;
+}
+
+function serveLabel(s: ReplayServe) {
+  return `${s.number === 2 ? '2nd' : '1st'} serve · ${s.side} · ${SERVE_WORD[s.status]}${s.double_fault ? ' · double fault' : ''}`;
+}
 
 /** Index of the last frame <= f in a sorted array, or -1. */
 function lastAtOrBefore(arr: number[], f: number) {
@@ -417,6 +438,30 @@ export default function Replay({
       ctx.globalAlpha = 1;
     }
 
+    if (layers.serves) {
+      // Target box of the serve in play, from contact until shortly after its bounce.
+      for (const sv of data.serves ?? []) {
+        const until = (sv.bounce_frame ?? sv.frame) + 1.5 * fps;
+        if (sv.frame > frame || frame > until) continue;
+        const r = serviceBox(sv.box);
+        if (r) {
+          ctx.globalAlpha = 0.28;
+          ctx.fillStyle = sv.bounce_frame != null && frame >= sv.bounce_frame ? SERVE_COLOR[sv.status] : '#fff4d8';
+          ctx.fillRect(X(r[0]), Y(r[1]), X(r[2]) - X(r[0]), Y(r[3]) - Y(r[1]));
+          ctx.globalAlpha = 1;
+        }
+        if (sv.bx != null && sv.by != null && sv.bounce_frame != null && frame >= sv.bounce_frame) {
+          ctx.fillStyle = SERVE_COLOR[sv.status];
+          ctx.strokeStyle = '#fff';
+          ctx.lineWidth = 1.5 * px;
+          ctx.beginPath();
+          ctx.rect(X(sv.bx) - 5 * px, Y(sv.by) - 5 * px, 10 * px, 10 * px);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+    }
+
     if (layers.playerTrails && i >= 0) {
       const from = lastAtOrBefore(t.frame, frame - 3 * fps);
       for (const slot of [1, 2] as const) {
@@ -513,7 +558,22 @@ export default function Replay({
     const speed = i >= 0 && t.frame[i] === frame ? t.bv[i] : null;
     const lastPoint = [...data.points].reverse().find((p) => p.frame <= frame);
     const lastBounce = [...data.bounces].reverse().find((b) => b.frame <= frame && frame - b.frame < 1.5 * fps);
-    return { speed, score: lastPoint?.score, lastBounce };
+    const serves = data.serves ?? [];
+    // Serve in play (from contact to 1.5 s after its bounce), else the clock running towards the next serve.
+    const serve = [...serves].reverse().find((s) => s.frame <= frame && frame <= (s.bounce_frame ?? s.frame) + 1.5 * fps);
+    let clock: { s: number; over: boolean; second: boolean } | null = null;
+    if (!serve) {
+      const next = serves.find((s) => s.frame > frame);
+      const gap = next ? (next.number === 2 ? next.since_first_serve_s : next.since_point_end_s) : null;
+      if (next && gap != null) {
+        const startF = next.frame - gap * fps;
+        if (frame >= startF) {
+          const el = (frame - startF) / fps;
+          clock = { s: el, over: next.number === 1 && el > SHOT_CLOCK_S, second: next.number === 2 };
+        }
+      }
+    }
+    return { speed, score: lastPoint?.score, lastBounce, serve, clock };
   }, [data, frame, fps]);
 
   // ------------------------------------------------------------ render
@@ -583,6 +643,16 @@ export default function Replay({
                   {readout.lastBounce.doubt ? ' · close' : ''}
                 </span>
               )}
+              {layers.serves && readout.serve && (
+                <span className={readout.serve.status === 'fault' ? 'rp-out' : readout.serve.status === 'in' ? 'rp-in' : ''} title={readout.serve.reason}>
+                  {serveLabel(readout.serve)}
+                </span>
+              )}
+              {layers.serves && readout.clock && (
+                <span className={readout.clock.over ? 'rp-out' : ''} title={readout.clock.second ? 'Time since the first serve' : `Time since the last point ended (limit ${SHOT_CLOCK_S} s)`}>
+                  {readout.clock.second ? '2nd serve in' : 'Serve clock'} {Math.floor(readout.clock.s)} s
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -639,6 +709,15 @@ export default function Replay({
                 title={`${b.call} at ${fmtTime((b.frame - startFrame) / fps)}`}
               />
             ))}
+            {layers.serves &&
+              (data.serves ?? []).map((sv) => (
+                <i
+                  key={`v${sv.frame}`}
+                  className={`rp-tick rp-serve rp-serve-${sv.status}`}
+                  style={{ left: pct(sv.frame) }}
+                  title={`${serveLabel(sv)} at ${fmtTime((sv.frame - startFrame) / fps)}${sv.over_clock ? ` · ${Math.round(sv.since_point_end_s ?? 0)} s after the last point (over ${SHOT_CLOCK_S} s)` : ''}`}
+                />
+              ))}
             {data.points.map((p) => (
               <i key={`p${p.frame}`} className="rp-tick rp-point" style={{ left: pct(p.frame) }} title={`Point: ${p.score}`} />
             ))}

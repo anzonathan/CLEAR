@@ -80,6 +80,19 @@ export function PersonCard({ p, highlight }: { p: PersonStats; highlight?: boole
             <div><dt>Work : rest</dt><dd>{mv.work_rest_ratio == null ? '—' : `${mv.work_rest_ratio.toFixed(1)} : 1`}</dd></div>
           </dl>
         </div>
+        {p.serve && (p.serve.judged > 0 || p.serve.uncertain > 0) && (
+          <div>
+            <span className="eyebrow">Serve (experimental)</span>
+            <dl>
+              <div><dt>1st in</dt><dd>{fmt(p.serve.first_in_pct, '%')}<small> {p.serve.first_in}/{p.serve.first}</small></dd></div>
+              <div><dt>2nd in</dt><dd>{fmt(p.serve.second_in_pct, '%')}<small> {p.serve.second_in}/{p.serve.second}</small></dd></div>
+              <div><dt>Double faults</dt><dd>{p.serve.double_faults}</dd></div>
+              <div><dt>Deuce / ad</dt><dd>{p.serve.deuce}<small> / {p.serve.ad}</small></dd></div>
+              <div><dt>Between points</dt><dd>{fmt(p.serve.avg_between_points_s, '', 0)}<small> s avg{p.serve.over_shot_clock ? `, ${p.serve.over_shot_clock} over 25 s` : ''}</small></dd></div>
+              <div><dt>Not judged</dt><dd>{p.serve.uncertain}</dd></div>
+            </dl>
+          </div>
+        )}
         {p.strokes.total > 0 && (
           <div>
             <span className="eyebrow">Strokes (experimental)</span>

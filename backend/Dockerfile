@@ -25,6 +25,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Commit id for improvement-cycle records (Coolify passes SOURCE_COMMIT when enabled;
+# without it cycles are still told apart by a hash of the vision code).
+ARG SOURCE_COMMIT=
+ENV CLEAR_COMMIT=${SOURCE_COMMIT}
+
 # Copy project
 COPY . .
 

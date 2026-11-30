@@ -1,7 +1,7 @@
 'use client';
 
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
-import { getMe, getCsrfToken, User } from './api';
+import { getMe, ensureCsrfToken, User } from './api';
 
 interface AuthContextType {
   user: User | null;
@@ -43,7 +43,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await fetch('/api/auth/logout/', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'X-CSRFToken': getCsrfToken() },
+        headers: { 'X-CSRFToken': await ensureCsrfToken() },
       });
     } catch (err) {
       // Ignore logout errors

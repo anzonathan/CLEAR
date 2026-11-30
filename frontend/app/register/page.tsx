@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/lib/auth-context';
+import { ensureCsrfToken } from '@/lib/api';
 import { homeFor } from '@/lib/roles';
 import Link from 'next/link';
 
@@ -17,14 +18,10 @@ export default function RegisterPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [showPassword2, setShowPassword2] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [csrfToken, setCsrfToken] = useState('');
 
   useEffect(() => {
-    // Fetch CSRF token on mount
-    fetch('/api/auth/csrf/', { credentials: 'include' })
-      .then(res => res.json())
-      .then(data => setCsrfToken(data.csrfToken))
-      .catch(() => {});
+    // Warm the CSRF cookie on mount; submit re-checks it.
+    ensureCsrfToken().catch(() => {});
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -38,6 +35,7 @@ export default function RegisterPage() {
     setLoading(true);
 
     try {
+      const csrfToken = await ensureCsrfToken();
       const res = await fetch('/api/auth/registration/', {
         method: 'POST',
         headers: {

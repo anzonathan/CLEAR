@@ -6,10 +6,21 @@ export function getCsrfToken(): string {
   return match ? decodeURIComponent(match[1]) : '';
 }
 
+// Returns a CSRF token, fetching one first if the cookie is not set yet.
+// An empty X-CSRFToken header makes Django reject the request ("incorrect length").
+export async function ensureCsrfToken(): Promise<string> {
+  const existing = getCsrfToken();
+  if (existing) return existing;
+  const res = await fetch(`${API_URL}/api/auth/csrf/`, { credentials: 'include' });
+  if (!res.ok) throw new Error(`Could not get CSRF token (${res.status})`);
+  const data = await res.json().catch(() => ({}));
+  return getCsrfToken() || data.csrfToken || '';
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   const csrfHeader: Record<string, string> =
-    method === 'GET' || method === 'HEAD' ? {} : { 'X-CSRFToken': getCsrfToken() };
+    method === 'GET' || method === 'HEAD' ? {} : { 'X-CSRFToken': await ensureCsrfToken() };
   const res = await fetch(`${API_URL}${path}`, {
     ...options,
     credentials: 'include',

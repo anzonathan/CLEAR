@@ -75,6 +75,7 @@ class DevGameSerializer(serializers.ModelSerializer):
     start_blockers = serializers.SerializerMethodField()
     recording_state = serializers.SerializerMethodField()
     uploaded = serializers.SerializerMethodField()
+    analysis_progress = serializers.SerializerMethodField()
 
     class Meta:
         model = Game
@@ -83,7 +84,11 @@ class DevGameSerializer(serializers.ModelSerializer):
             'match_id', 'recording_id', 'recorded', 'videos', 'segments', 'start_blockers',
             'dev_mode', 'next_game_id', 'recording_state', 'started_at', 'ended_at',
             'analysis_status', 'analysis', 'player_stats', 'created_at', 'uploaded', 'sync',
+            'analysis_progress',
         ]
+
+    def get_analysis_progress(self, obj):
+        return services.analysis_progress(obj)
 
     def get_uploaded(self, obj):
         """True when the recording was uploaded rather than filmed live (no live camera behind it)."""

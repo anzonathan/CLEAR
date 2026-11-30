@@ -197,6 +197,42 @@ class DevGameApiTests(TestCase):
         self.game.refresh_from_db()
         self.assertEqual(list(self.game.analysis['segments']), ['r2'])
 
+    def test_progress_and_cancel_keep_finished_runs(self):
+        segs = [
+            {'id': 'r1', 'end': 'end_a', 'label': 'Rally 1', 'start_s': 0.5, 'end_s': 1.0},
+            {'id': 'r2', 'end': 'end_a', 'label': 'Rally 2', 'start_s': 1.0, 'end_s': 1.9},
+        ]
+        self.client.put(self.url('segments/'), {'segments': segs}, format='json')
+        seen = []
+        real_finish = services._Job.finish_run
+
+        def finish_then_cancel(job):
+            real_finish(job)
+            seen.append(self.client.get(self.url()).json()['analysis_progress'])
+            # Cancel through the API while the job is live, as the button does.
+            resp = self.client.post(self.url('cancel-analysis/'))
+            self.assertEqual(resp.json()['cancelling'], True)
+
+        with mock.patch.object(services._Job, 'finish_run', finish_then_cancel):
+            self.client.post(self.url('analyze/'), {'segment_ids': ['r1', 'r2']}, format='json')
+        prog = seen[0]
+        self.assertEqual([r['key'] for r in prog['runs']], ['r1', 'r2'])
+        self.assertEqual((prog['run_index'], prog['frames_done'], prog['frames_total']), (0, 15, 42))
+        self.game.refresh_from_db()
+        self.assertEqual(self.game.analysis_status, 'done')
+        self.assertEqual(list(self.game.analysis['segments']), ['r1'])  # r2 was cut short and dropped
+        self.assertIn('cancelled_at', self.game.analysis)
+        self.assertIsNone(self.client.get(self.url()).json()['analysis_progress'])
+        self.assertEqual(self.client.post(self.url('cancel-analysis/')).status_code, 409)
+
+    def test_stale_running_analysis_can_be_reset(self):
+        Game.objects.filter(id=self.game.id).update(analysis_status='running')  # e.g. server restarted mid-run
+        self.assertEqual(self.client.get(self.url()).json()['analysis_progress'], {'stale': True})
+        resp = self.client.post(self.url('cancel-analysis/'))
+        self.assertEqual(resp.json()['reset'], True)
+        self.game.refresh_from_db()
+        self.assertEqual(self.game.analysis_status, 'none')
+
     def test_analyse_unknown_segment_is_rejected(self):
         resp = self.client.post(self.url('analyze/'), {'segment_ids': ['nope']}, format='json')
         self.assertEqual(resp.status_code, 400)

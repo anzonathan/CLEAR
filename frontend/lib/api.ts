@@ -394,6 +394,8 @@ export interface SegmentReport extends AnalysisReport {
 export interface GameAnalysis {
   error?: string;
   finished_at?: string;
+  /** Set when the last analysis was cancelled (finished runs are kept). */
+  cancelled_at?: string;
   cameras?: Partial<Record<GameEnd | string, AnalysisReport>>;
   segments?: Record<string, SegmentReport>;
 }
@@ -509,6 +511,8 @@ export interface DevGame {
   /** The recording was uploaded, not filmed live. */
   uploaded: boolean;
   sync: GameSync | Record<string, never>;
+  /** Live progress while analysis_status is 'running'; {stale: true} when the job died (server restart). */
+  analysis_progress?: AnalysisProgress | { stale: true } | null;
 }
 
 /** offset_s = start of End B's video minus start of End A's video (seconds). */
@@ -615,6 +619,26 @@ export async function getDevGames(status?: GameStatus) {
 
 export async function getDevGame(id: string) {
   return request<DevGame>(`/api/dev/games/${id}/`);
+}
+
+export interface AnalysisProgress {
+  started_at: string;
+  elapsed_s: number;
+  run_index: number;
+  runs: { key: string; label: string; frames: number }[];
+  run_label: string;
+  run_frame: number;
+  run_frames: number;
+  frames_done: number;
+  frames_total: number;
+  fraction: number | null;
+  fps: number | null;
+  eta_s: number | null;
+  cancelling: boolean;
+}
+
+export async function cancelDevGameAnalysis(id: string) {
+  return request<{ cancelling: boolean; reset?: boolean; game: DevGame }>(`/api/dev/games/${id}/cancel-analysis/`, { method: 'POST' });
 }
 
 export async function analyzeDevGame(id: string, segmentIds?: string[]) {
@@ -1605,6 +1629,8 @@ export interface SweepBatch {
   clip_ref: { game_id: string; end: string; segment_id: string | null } | null;
   imported: boolean;
   labelled: string[];
+  annotation_job_id: string;
+  annotation: { job_id: string; name: string; status: string; done: number; total: number } | null;
   set_status: '' | 'downloading' | 'processing' | 'ready' | 'failed';
   set_error: string;
   created_at: string;
@@ -1664,7 +1690,9 @@ export function deleteSweepBatch(id: string) {
   return request<void>(`/api/dev/sweep/batches/${id}/`, { method: 'DELETE' });
 }
 export function importSweepClips() {
-  return request<{ created: number; updated: number; clips: number }>('/api/dev/sweep/batches/import/', { method: 'POST' });
+  return request<{ created: number; updated: number; clips: number; jobs: number; warning: string }>('/api/dev/sweep/batches/import/', {
+    method: 'POST',
+  });
 }
 export function labelSweepBatches(ids: string[], label: string, remove = false) {
   return request<{ changed: number }>('/api/dev/sweep/batches/label/', {

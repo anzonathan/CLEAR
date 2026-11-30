@@ -6,6 +6,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import {
   analyzeDevGame,
+  cancelDevGameAnalysis,
   createAnnotationJobs,
   devGameChartUrl,
   getDevGame,
@@ -23,6 +24,49 @@ import { CameraFeed, LiveCourt } from '@/components/LiveFeeds';
 import VideoTrimmer from '@/components/VideoTrimmer';
 import Replay from '@/components/Replay';
 import PlayerStats from '@/components/PlayerStats';
+
+const fmtDur = (s: number) =>
+  s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.max(1, Math.round(s))} s`;
+
+/** Which run is going, how far, how fast, and roughly how long is left. */
+function AnalysisProgressBar({ progress }: { progress: DevGame['analysis_progress'] }) {
+  if (!progress) return <p className="muted">Starting analysis…</p>;
+  if ('stale' in progress)
+    return (
+      <p className="form-error">
+        This analysis stopped when the server restarted. Press Cancel analysis to reset it, then start it again.
+      </p>
+    );
+  const p = progress;
+  const pct = p.fraction != null ? Math.min(100, p.fraction * 100) : 0;
+  return (
+    <div className="panel an-progress" aria-live="polite">
+      <div className="an-progress-top">
+        <b>
+          {p.cancelling ? 'Cancelling after the current frame… ' : ''}
+          Run {p.run_index + 1} of {p.runs.length}: {p.run_label}
+        </b>
+        <span className="muted">
+          {Math.floor(pct)}% · frame {p.run_frame.toLocaleString()} of {p.run_frames.toLocaleString()}
+          {p.fps ? ` · ${p.fps.toFixed(1)} frames/s` : ''}
+          {p.eta_s != null ? ` · about ${fmtDur(p.eta_s)} left` : ''} · running {fmtDur(p.elapsed_s)}
+        </span>
+      </div>
+      <div className="ann-bar" role="progressbar" aria-label="Analysis progress" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
+        <i style={{ width: `${pct}%` }} />
+      </div>
+      {p.runs.length > 1 && (
+        <ol className="an-runs">
+          {p.runs.map((r, i) => (
+            <li key={r.key} className={i < p.run_index ? 'done' : i === p.run_index ? 'now' : ''}>
+              {r.label} <span className="muted">({r.frames.toLocaleString()} frames)</span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
 
 /** Recording preview (scrub and trim) and the post-analysis replay share one spot, switched by tabs. */
 function RecordingTabs({ game, setGame }: { game: DevGame; setGame: React.Dispatch<React.SetStateAction<DevGame | null>> }) {
@@ -442,15 +486,37 @@ export default function DevGamePage() {
                   : 'No recording was saved for this game, so it cannot be analysed.'}
               </p>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy || !game.recorded || game.analysis_status === 'running'}
-              onClick={() => run(() => analyzeDevGame(game.id), 'Analysis started')}
-            >
-              {game.analysis_status === 'running' ? 'Analysing…' : game.analysis?.cameras ? 'Run full again' : 'Analyse full recording'}
-            </button>
+            {game.analysis_status === 'running' ? (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy || (game.analysis_progress != null && 'cancelling' in game.analysis_progress && game.analysis_progress.cancelling)}
+                onClick={() =>
+                  window.confirm('Cancel this analysis? Runs that already finished are kept.') &&
+                  run(async () => (await cancelDevGameAnalysis(game.id)).game, 'Cancelling analysis')
+                }
+              >
+                {game.analysis_progress && 'cancelling' in game.analysis_progress && game.analysis_progress.cancelling ? 'Cancelling…' : 'Cancel analysis'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={`btn ${(game.segments ?? []).length ? 'btn-secondary' : 'btn-primary'}`}
+                disabled={busy || !game.recorded}
+                onClick={() =>
+                  window.confirm(
+                    `Analyse every frame of ${game.recorded > 1 ? 'both full recordings' : 'the full recording'}? Long videos can take hours.\n\nTo analyse only part, mark segments in the Recording preview and press "Analyse selected".`
+                  ) && run(() => analyzeDevGame(game.id), 'Analysis started')
+                }
+              >
+                {game.analysis?.cameras ? 'Run full again' : 'Analyse full recording'}
+              </button>
+            )}
           </div>
+          {game.analysis_status === 'running' && <AnalysisProgressBar progress={game.analysis_progress} />}
+          {game.analysis_status !== 'running' && game.analysis?.cancelled_at && (
+            <p className="muted">Last analysis was cancelled. Runs that finished before it are kept.</p>
+          )}
           {game.analysis_status === 'failed' && <p className="form-error">{game.analysis?.error ?? 'Analysis failed.'}</p>}
           <RecordingTabs game={game} setGame={setGame} />
           {game.analysis_status === 'done' && (

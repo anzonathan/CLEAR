@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import threading
+import time
 from pathlib import Path
 
 from django.db import close_old_connections, transaction
@@ -483,6 +484,114 @@ def start_analysis(game, segment_ids=None, full=None):
     return game
 
 
+# ------------------------------------------------------------------ analysis jobs: progress + cancel
+class AnalysisCancelled(Exception):
+    pass
+
+
+class _Job:
+    """In-memory state of one running analysis (one backend process, so a dict is enough)."""
+
+    def __init__(self, game_id, runs):
+        self.game_id = game_id
+        self.cancel = threading.Event()
+        self.runs = runs  # [{'key', 'label', 'frames'}]
+        self.index = 0
+        self.frame = 0
+        self.total = 0
+        self.started = time.monotonic()
+        self.run_started = self.started
+        self.done_frames = 0
+        self.started_at = timezone.now().isoformat()
+
+    def start_run(self, key):
+        for i, r in enumerate(self.runs):
+            if r['key'] == key:
+                self.index = i
+        self.frame, self.total = 0, 0
+        self.run_started = time.monotonic()
+
+    def finish_run(self):
+        self.done_frames += self.frame
+        self.frame = 0
+
+    def tick(self, done, total):
+        if self.cancel.is_set():
+            raise AnalysisCancelled()
+        self.frame, self.total = done, total or self.runs[self.index]['frames']
+
+    def to_dict(self):
+        all_frames = sum(r['frames'] for r in self.runs) or 0
+        done = self.done_frames + self.frame
+        elapsed = time.monotonic() - self.started
+        fps = done / elapsed if elapsed > 1 and done else None
+        run = self.runs[self.index] if self.runs else {'label': '', 'key': ''}
+        return {
+            'started_at': self.started_at,
+            'elapsed_s': round(elapsed, 1),
+            'run_index': self.index,
+            'runs': [{'key': r['key'], 'label': r['label'], 'frames': r['frames']} for r in self.runs],
+            'run_label': run['label'],
+            'run_frame': self.frame,
+            'run_frames': self.total or run.get('frames', 0),
+            'frames_done': done,
+            'frames_total': all_frames,
+            'fraction': round(done / all_frames, 4) if all_frames else None,
+            'fps': round(fps, 2) if fps else None,
+            'eta_s': round((all_frames - done) / fps) if fps and all_frames else None,
+            'cancelling': self.cancel.is_set(),
+        }
+
+
+_jobs = {}
+_jobs_lock = threading.Lock()
+
+
+def analysis_progress(game):
+    """Live progress of the game's running analysis; ``{'stale': True}`` when the database says
+    running but no job is alive here (the server restarted mid-run)."""
+    if game.analysis_status != 'running':
+        return None
+    with _jobs_lock:
+        job = _jobs.get(game.id)
+    return job.to_dict() if job else {'stale': True}
+
+
+def cancel_analysis(game):
+    """Stop a running analysis. Runs that already finished are kept. A run left 'running' by a
+    restart is reset straight away."""
+    if game.analysis_status != 'running':
+        raise GameError('No analysis is running.', status=409)
+    with _jobs_lock:
+        job = _jobs.get(game.id)
+    if job is not None:
+        job.cancel.set()
+        return {'cancelling': True}
+    analysis = dict(game.analysis or {})
+    has = bool(analysis.get('cameras') or analysis.get('segments'))
+    analysis['cancelled_at'] = timezone.now().isoformat()
+    Game.objects.filter(id=game.id).update(analysis_status='done' if has else 'none', analysis=analysis)
+    return {'cancelling': False, 'reset': True}
+
+
+def _plan_runs(game, files, segments, full):
+    from .media import video_info
+
+    runs = []
+    paths = dict(files)
+    if full:
+        for camera_id, path in files:
+            end = 'end_a' if camera_id == game.camera_a_id else 'end_b'
+            frames = video_info(path)['frames'] if path.exists() else 0
+            runs.append({'key': f'{end}_full', 'label': f'{END_LABEL[end]} full recording', 'frames': frames})
+    for seg in segments or []:
+        path = paths.get(camera_for_end(game, seg['end']))
+        fps = video_info(path)['fps'] if path and path.exists() else 30.0
+        frames = max(0, int(round((seg['end_s'] - seg['start_s']) * fps)))
+        runs.append({'key': seg['id'], 'label': f'{END_LABEL[seg["end"]]} · {seg["label"]}', 'frames': frames})
+    return runs
+
+
 def _calibrator_for(manager, camera_id):
     from src.calibration.homography import CourtCalibrator
 
@@ -508,10 +617,10 @@ def _record_cycle(manager, game, run_id, end, camera_id, report, label=None):
         log.exception('Could not record cycle stages for game %s run %s', game.id, run_id)
 
 
-def _run_full(game, manager, files, out_root):
+def _run_full(game, manager, files, out_root, job=None, results=None):
     from src.pipeline import ClearPipeline
 
-    results = {}
+    results = {} if results is None else results
     for camera_id, path in files:
         if not path.exists():
             results[camera_id] = {'error': 'Recording file is missing.'}
@@ -519,7 +628,11 @@ def _run_full(game, manager, files, out_root):
         calib = _calibrator_for(manager, camera_id)
         end = 'end_a' if camera_id == game.camera_a_id else 'end_b'
         pipeline = ClearPipeline(calibrator=calib, court_mode=game.court_mode)
-        report = pipeline.run_video(path, out_root / camera_id)
+        if job:
+            job.start_run(f'{end}_full')
+        report = pipeline.run_video(path, out_root / camera_id, progress=job.tick if job else None)
+        if job:
+            job.finish_run()
         _record_cycle(manager, game, f'{end}_full', end, camera_id, report)
         report.pop('video_out_path', None)
         report.pop('annotated_video', None)
@@ -527,13 +640,13 @@ def _run_full(game, manager, files, out_root):
     return results
 
 
-def _run_segments(game, manager, files, segments):
+def _run_segments(game, manager, files, segments, job=None, results=None):
     from src.pipeline import ClearPipeline
 
     from .media import video_info
 
     paths = dict(files)
-    results = {}
+    results = {} if results is None else results
     for seg in segments:
         camera_id = camera_for_end(game, seg['end'])
         path = paths.get(camera_id)
@@ -545,16 +658,23 @@ def _run_segments(game, manager, files, segments):
         fps = video_info(path)['fps']
         calib = _calibrator_for(manager, camera_id)
         pipeline = ClearPipeline(calibrator=calib, court_mode=game.court_mode)
+        if job:
+            job.start_run(seg['id'])
         try:
             report = pipeline.run_video(
                 path, segment_dir(game, seg),
                 start_frame=int(round(seg['start_s'] * fps)),
                 end_frame=int(round(seg['end_s'] * fps)),
+                progress=job.tick if job else None,
             )
+        except AnalysisCancelled:
+            raise
         except Exception as exc:
             log.exception('Segment %s of game %s failed', seg['id'], game.id)
             results[seg['id']] = {**base, 'error': str(exc)}
             continue
+        if job:
+            job.finish_run()
         _record_cycle(manager, game, seg['id'], seg['end'], camera_id, report, label=seg['label'])
         report.pop('annotated_video', None)
         results[seg['id']] = {**base, 'calibrated': calib is not None,
@@ -564,20 +684,39 @@ def _run_segments(game, manager, files, segments):
 
 def _run_analysis(game_id, files, out_root, segments=None, full=None):
     close_old_connections()
+    job = None
     try:
         game = Game.objects.get(id=game_id)
         manager = get_field_manager()
         analysis = dict(game.analysis or {})
         analysis.pop('error', None)
+        analysis.pop('cancelled_at', None)
         if full is None:
             full = segments is None
-        if full:
-            analysis['cameras'] = _run_full(game, manager, files, out_root)
-            analysis['finished_at'] = timezone.now().isoformat()
-        if segments:
-            done = dict(analysis.get('segments') or {})
-            done.update(_run_segments(game, manager, files, segments))
-            analysis['segments'] = done
+        job = _Job(game_id, _plan_runs(game, files, segments, full))
+        with _jobs_lock:
+            _jobs[game_id] = job
+        cams = dict(analysis.get('cameras') or {}) if full else None
+        done = dict(analysis.get('segments') or {})
+        try:
+            if full:
+                _run_full(game, manager, files, out_root, job=job, results=cams)
+                analysis['cameras'] = cams
+                analysis['finished_at'] = timezone.now().isoformat()
+            if segments:
+                _run_segments(game, manager, files, segments, job=job, results=done)
+                analysis['segments'] = done
+        except AnalysisCancelled:
+            # Keep every run that finished before the cancel; the one in progress is dropped.
+            if full and cams:
+                analysis['cameras'] = cams
+            if done:
+                analysis['segments'] = done
+            analysis['cancelled_at'] = timezone.now().isoformat()
+            has = bool(analysis.get('cameras') or analysis.get('segments'))
+            Game.objects.filter(id=game_id).update(analysis_status='done' if has else 'none', analysis=analysis)
+            log.info('Analysis of game %s cancelled', game_id)
+            return
         Game.objects.filter(id=game_id).update(analysis_status='done', analysis=analysis)
         from .replay import refresh_stats  # per-person stats follow the new analysis
 
@@ -589,6 +728,9 @@ def _run_analysis(game_id, files, out_root, segments=None, full=None):
         analysis['error'] = str(exc)
         Game.objects.filter(id=game_id).update(analysis_status='failed', analysis=analysis)
     finally:
+        with _jobs_lock:
+            if _jobs.get(game_id) is job:
+                _jobs.pop(game_id, None)
         close_old_connections()
 
 

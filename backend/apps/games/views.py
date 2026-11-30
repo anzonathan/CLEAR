@@ -254,6 +254,17 @@ class DevGameViewSet(ReplayMixin, viewsets.ReadOnlyModelViewSet):
             return _error(exc)
         return Response(self.get_serializer(game).data, status=status.HTTP_202_ACCEPTED)
 
+    @action(detail=True, methods=['post'], url_path='cancel-analysis')
+    def cancel_analysis(self, request, pk=None):
+        """Stop the running analysis; finished runs are kept."""
+        game = self.get_object()
+        try:
+            res = services.cancel_analysis(game)
+        except services.GameError as exc:
+            return _error(exc)
+        game.refresh_from_db()
+        return Response({**res, 'game': self.get_serializer(game).data})
+
     @action(detail=True, methods=['put'])
     def segments(self, request, pk=None):
         """Replace the game's segment list: ``{"segments": [{id, end, label, start_s, end_s}]}``."""

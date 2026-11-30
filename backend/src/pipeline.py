@@ -7,7 +7,7 @@ import json
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Callable, Dict, List, Literal, Optional, Tuple
 import cv2
 import matplotlib
 matplotlib.use("Agg")
@@ -290,8 +290,12 @@ class ClearPipeline:
         max_frames: Optional[int] = None,
         start_frame: int = 0,
         end_frame: Optional[int] = None,
+        progress: Optional[Callable[[int, int], None]] = None,
     ) -> Dict[str, object]:
         """Run pipeline on a video file and write annotated video, JSON logs, tracks and court chart.
+
+        ``progress(done, total)`` is called every few frames; raising from it stops the run
+        (used to cancel analysis jobs).
 
         ``start_frame``/``end_frame`` (end exclusive) restrict analysis to one segment of the
         video. Frame indices in every output stay absolute to the source video, so bounces and
@@ -339,28 +343,39 @@ class ClearPipeline:
         self.last_players = {}
         frame_idx = start_frame
         processed = 0
-        while True:
-            if end_frame is not None and frame_idx >= end_frame:
-                break
-            if max_frames is not None and processed >= max_frames:
-                break
-            t = time.perf_counter()
-            ret, frame = cap.read()
-            if not ret:
-                break
+        stop = n_source if end_frame is None else (min(end_frame, n_source) if n_source else end_frame)
+        total = max(0, (stop or 0) - start_frame)
+        if max_frames is not None:
+            total = min(total, max_frames) if total else max_frames
+        try:
+            if progress is not None:
+                progress(0, total)
+            while True:
+                if end_frame is not None and frame_idx >= end_frame:
+                    break
+                if max_frames is not None and processed >= max_frames:
+                    break
+                t = time.perf_counter()
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-            frame = ensure_landscape(frame)
-            self._tick("decode", t)
-            annotated, ball_state = self.process_frame(frame, frame_idx=frame_idx)
-            t = time.perf_counter()
-            writer.write(annotated)
-            self._tick("write", t)
-            track_rows.append(self._track_row(frame_idx, ball_state))
-            frame_idx += 1
-            processed += 1
-
-        cap.release()
-        writer.release()
+                frame = ensure_landscape(frame)
+                self._tick("decode", t)
+                annotated, ball_state = self.process_frame(frame, frame_idx=frame_idx)
+                t = time.perf_counter()
+                writer.write(annotated)
+                self._tick("write", t)
+                track_rows.append(self._track_row(frame_idx, ball_state))
+                frame_idx += 1
+                processed += 1
+                if progress is not None and processed % 15 == 0:
+                    progress(processed, total)
+        finally:
+            cap.release()
+            writer.release()
+        if progress is not None:
+            progress(processed, total)
         self._finalize_service_faults()
 
         report = self.build_report(total_frames=processed, video_out_path=str(video_out_file))

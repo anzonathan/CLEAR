@@ -10,6 +10,9 @@ import numpy as np
 
 from .court_geometry import ANCHOR_COORDS_M, DEFAULT_4_ANCHOR_NAMES, SPEC
 
+# Below this many points the fit is plain least squares (see fit_from_anchors).
+RANSAC_MIN_POINTS = 8
+
 
 class CourtCalibrator:
     """Maps between image pixels (u, v) and ITF court coordinates (x_m, y_m) via homography."""
@@ -25,6 +28,7 @@ class CourtCalibrator:
         self.H_img_to_court: Optional[np.ndarray] = None
         self.reproj_error_px: float = 0.0
         self.reproj_error_cm: float = 3.0
+        self.loo_error_cm: Optional[float] = None
         self.method: str = "anchors"
 
         if len(self.anchors_px) >= 4:
@@ -45,7 +49,13 @@ class CourtCalibrator:
         pts_m = np.array([self.anchors_m[k] for k in valid_names], dtype=np.float64)
         pts_px = np.array([self.anchors_px[k] for k in valid_names], dtype=np.float64)
 
-        H_c2i, _ = cv2.findHomography(pts_m, pts_px, method=cv2.RANSAC, ransacReprojThreshold=5.0)
+        # Least squares over every point averages out click noise. With few points RANSAC
+        # (5 px threshold) tends to drop a correct point and fit the rest, so only use it
+        # when there are enough points for an outlier to stand out.
+        if len(valid_names) >= RANSAC_MIN_POINTS:
+            H_c2i, _ = cv2.findHomography(pts_m, pts_px, method=cv2.RANSAC, ransacReprojThreshold=5.0)
+        else:
+            H_c2i = None
         if H_c2i is None:
             H_c2i, _ = cv2.findHomography(pts_m, pts_px, method=0)
         if H_c2i is None:
@@ -64,10 +74,25 @@ class CourtCalibrator:
         self.reproj_error_cm = max(1.5, float(np.mean(err_cm)))
         self.method = f"anchors_{len(valid_names)}"
 
+        # Honest error: refit without each point and measure that point (needs 5+ points).
+        # The fit residual above is optimistic because the points were used to fit.
+        self.loo_error_cm = None
+        if len(valid_names) >= 5:
+            loo = []
+            for i in range(len(valid_names)):
+                keep = [j for j in range(len(valid_names)) if j != i]
+                H_i, _ = cv2.findHomography(pts_px[keep], pts_m[keep], method=0)
+                if H_i is not None:
+                    p = cv2.perspectiveTransform(pts_px[i : i + 1].reshape(1, 1, 2), H_i)[0, 0]
+                    loo.append(float(np.hypot(*(p - pts_m[i])) * 100.0))
+            if loo:
+                self.loo_error_cm = round(float(np.mean(loo)), 2)
+
         return {
             "num_anchors": len(valid_names),
             "reproj_error_px": round(self.reproj_error_px, 2),
             "reproj_error_cm": round(self.reproj_error_cm, 2),
+            "loo_error_cm": self.loo_error_cm,
         }
 
     @classmethod
@@ -161,6 +186,7 @@ class CourtCalibrator:
             "anchors_px": {k: list(v) for k, v in self.anchors_px.items()},
             "reproj_error_px": round(self.reproj_error_px, 4),
             "reproj_error_cm": round(self.reproj_error_cm, 4),
+            "loo_error_cm": self.loo_error_cm,
             "H_court_to_img": self.H_court_to_img.tolist() if self.H_court_to_img is not None else None,
             "H_img_to_court": self.H_img_to_court.tolist() if self.H_img_to_court is not None else None,
         }

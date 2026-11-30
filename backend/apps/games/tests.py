@@ -1156,3 +1156,118 @@ class TrainingSetAndOverlayTests(TestCase):
         self.assertEqual(calls, [('cam1', {'overlays': {'pose': True}})])
         self.assertEqual(self.client.post('/api/field/cameras/cam1/overlays/', {'nope': True}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/field/cameras/cam1/overlays/', {'pose': 'yes'}, format='json').status_code, 400)
+
+
+class ApplyCalibrationTests(TestCase):
+    """Annotator homography -> a game end's camera calibration (rescaled to the camera's frames)."""
+
+    def setUp(self):
+        import json
+
+        from src.calibration.homography import CourtCalibrator
+
+        from .models import AnnotationJob
+
+        User = get_user_model()
+        self.dev = User.objects.create_user(email='ac-dev@example.com', password='x', name='Dev', role='developer')
+        a = User.objects.create_user(email='ac-a@example.com', password='x', name='A')
+        b = User.objects.create_user(email='ac-b@example.com', password='x', name='B')
+        conn = Connection.objects.create(user_a=a, user_b=b)
+        self.game = Game.objects.create(
+            connection=conn, created_by=a, scheduled_at='2026-01-01T10:00Z', status='completed',
+            camera_a_id='camA', camera_b_id='camB', recording_id='rec1',
+        )
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name)
+        rec = self.data_dir / 'recordings' / 'rec1'
+        rec.mkdir(parents=True)
+        _write_mp4v(rec / 'camA_raw.mp4', frames=10, size=(320, 180))
+        data_dir = self.data_dir
+
+        class Manager:
+            def __init__(self):
+                self.data_dir = str(data_dir)
+                self.registry = SimpleNamespace(calibration_path=lambda cid: data_dir / 'cameras' / cid / 'calib.json')
+
+            def save_calibration(self, camera_id, anchors_px, method='manual'):
+                cal = CourtCalibrator(anchors_px={k: tuple(v) for k, v in anchors_px.items()})
+                cal.method = method
+                cal.save(self.registry.calibration_path(camera_id))
+                return cal
+
+            def _runtime_for(self, camera_id):
+                return None
+
+        self.manager = Manager()
+        for target in ('apps.games.services.get_field_manager', 'apps.games.views.get_field_manager'):
+            p = mock.patch(target, return_value=self.manager)
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = APIClient()
+        self.client.force_authenticate(self.dev)
+
+        # Points from a known camera, in a 640x360 frame (twice the recording size).
+        import cv2
+        from src.calibration.court_geometry import ANCHOR_COORDS_M
+
+        H = np.array([[20.0, 4.0, 50.0], [0.5, 6.0, 10.0], [0.0, 0.01, 1.0]])
+        names = ['far_left_doubles', 'far_right_doubles', 'near_right_doubles', 'near_left_doubles', 'net_center', 'near_service_center']
+        self.big = {n: cv2.perspectiveTransform(np.array([[ANCHOR_COORDS_M[n]]], dtype=np.float64), H)[0, 0].tolist() for n in names}
+        self.json = json
+        self.AnnotationJob = AnnotationJob
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _job(self, width, height, source, points):
+        from src.annotation import fit_calibration
+
+        return self.AnnotationJob.objects.create(
+            name='j', created_by=self.dev, source=source, video_path='x', width=width, height=height,
+            status='ready', calibration=fit_calibration(points, {}),
+        )
+
+    def test_upload_job_is_rescaled_to_the_camera(self):
+        job = self._job(640, 360, {'kind': 'upload'}, self.big)
+        url = f'/api/dev/annotations/{job.id}/apply-calibration/'
+        self.assertEqual(self.client.post(url, {}, format='json').status_code, 400)  # an upload needs a target
+        resp = self.client.post(url, {'game_id': self.game.id, 'end': 'end_a'}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        body = resp.json()
+        self.assertEqual(body['applied']['scale'], 0.5)
+        # Clicks are stored to 0.1 px; on this low-resolution synthetic camera that alone is ~1.5 cm.
+        self.assertLess(body['camera_loo_error_cm'], 3.0)
+        saved = self.json.loads((self.data_dir / 'cameras' / 'camA' / 'calib.json').read_text())
+        self.assertEqual(saved['method'], 'annotator')
+        u, v = self.big['far_left_doubles']
+        self.assertAlmostEqual(saved['anchors_px']['far_left_doubles'][0], u / 2, places=1)
+        self.assertAlmostEqual(saved['anchors_px']['far_left_doubles'][1], v / 2, places=1)
+        job.refresh_from_db()
+        self.assertEqual(len(job.calibration['applied']), 1)
+
+    def test_clip_job_uses_its_own_game_end(self):
+        small = {k: [u / 2, v / 2] for k, (u, v) in self.big.items()}
+        job = self._job(320, 180, {'kind': 'clip', 'game_id': self.game.id, 'end': 'end_a', 'segment_id': None}, small)
+        resp = self.client.post(f'/api/dev/annotations/{job.id}/apply-calibration/', {}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()['applied']['scale'], 1.0)
+
+    def test_shape_mismatch_and_unfitted(self):
+        job = self._job(640, 640, {'kind': 'upload'}, self.big)
+        resp = self.client.post(f'/api/dev/annotations/{job.id}/apply-calibration/', {'game_id': self.game.id, 'end': 'end_a'}, format='json')
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn('different shape', resp.json()['error'])
+        job = self._job(640, 360, {'kind': 'upload'}, {})
+        self.assertEqual(self.client.post(f'/api/dev/annotations/{job.id}/apply-calibration/', {'game_id': self.game.id, 'end': 'end_a'}, format='json').status_code, 400)
+
+    def test_least_squares_fit_and_leave_one_out(self):
+        from src.calibration.homography import CourtCalibrator
+
+        exact = CourtCalibrator(anchors_px={k: tuple(v) for k, v in self.big.items()})
+        self.assertLess(exact.loo_error_cm, 0.5)
+        # One click 6 px off: least squares keeps every point, so the error shows up honestly.
+        noisy = dict(self.big)
+        noisy['net_center'] = [noisy['net_center'][0] + 6, noisy['net_center'][1]]
+        cal = CourtCalibrator(anchors_px={k: tuple(v) for k, v in noisy.items()})
+        self.assertGreater(cal.loo_error_cm, exact.loo_error_cm)
+        self.assertIsNone(CourtCalibrator(anchors_px={k: tuple(self.big[k]) for k in list(self.big)[:4]}).loo_error_cm)

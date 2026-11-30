@@ -167,6 +167,7 @@ class CameraViewSet(viewsets.ModelViewSet):
             'method': cal.method,
             'anchors_px': {k: list(v) for k, v in cal.anchors_px.items()},
             'reproj_error_cm': round(cal.reproj_error_cm, 2),
+            'loo_error_cm': cal.loo_error_cm,
         })
 
     @action(detail=True, methods=['post'], url_path='calibration/auto')

@@ -506,9 +506,94 @@ def save_calibration(job, body):
     body = body if isinstance(body, dict) else {}
     res = fit_calibration(body.get('anchors_px') or {}, body.get('checks_px') or {})
     res['frame'] = body.get('frame')
+    if (job.calibration or {}).get('applied'):
+        res['applied'] = job.calibration['applied']  # history of cameras it was sent to
     job.calibration = res
     job.save(update_fields=['calibration', 'updated_at'])
     return res
+
+
+def _target_size(manager, game, camera_id):
+    """(width, height) of the frames this camera's calibration is used on."""
+    from . import media
+
+    raw = media.recording_path(manager, game.recording_id, camera_id, 'raw') if game.recording_id else None
+    if raw is not None:
+        info = media.video_info(raw)
+        if info['width']:
+            return info['width'], info['height'], 'recording'
+    runtime = manager._runtime_for(camera_id) if hasattr(manager, '_runtime_for') else None
+    frame = getattr(runtime, 'raw_frame', None) if runtime is not None else None
+    if frame is not None:
+        return frame.shape[1], frame.shape[0], 'live camera'
+    return None
+
+
+def apply_calibration(job, body, user):
+    """Save this job's fitted court points as a game end's camera calibration.
+
+    The points are rescaled from the job's frames to the camera's frames (the server
+    stores recordings and live frames at stream size, uploads keep full size). The live
+    feed picks it up at once if the camera is streaming; analysis uses it from the next
+    run, which ``reanalyse`` starts now.
+    """
+    body = body if isinstance(body, dict) else {}
+    cal = job.calibration or {}
+    anchors = cal.get('anchors_px') or {}
+    if not cal.get('ok') or len(anchors) < 4:
+        raise GameError('Fit a homography first: at least 4 fit points.')
+    src = job.source or {}
+    game_id = str(body.get('game_id') or (src.get('game_id') if src.get('kind') == 'clip' else '') or '')
+    end = body.get('end') or (src.get('end') if src.get('kind') == 'clip' else None)
+    if not game_id or end not in services.END_LABEL:
+        raise GameError('Choose the game and end (End A or End B) to calibrate.')
+    game = Game.objects.filter(id=game_id).first()
+    if game is None:
+        raise GameError('Game not found.', status=404)
+    camera_id = services.camera_for_end(game, end)
+    if not camera_id:
+        raise GameError(f'{services.END_LABEL[end]} of this game has no camera.')
+    manager = services.require_manager()
+    size = _target_size(manager, game, camera_id)
+    if size is None:
+        raise GameError('This end has no recording and its camera is not streaming, so the frame size is unknown.')
+    tw, th, size_from = size
+    sx, sy = tw / float(job.width), th / float(job.height)
+    if abs(sx - sy) > 0.02 * max(sx, sy):
+        raise GameError(
+            f'The frames have a different shape ({job.width}x{job.height} here, {tw}x{th} on the camera), '
+            'so these points do not fit that camera.'
+        )
+    scaled = {k: [round(u * sx, 2), round(v * sy, 2)] for k, (u, v) in anchors.items()}
+    try:
+        saved = manager.save_calibration(camera_id, scaled, method='annotator')
+    except ValueError as exc:
+        raise GameError(str(exc))
+    if saved is None:
+        raise GameError('That camera no longer exists on the server.', status=404)
+
+    entry = {
+        'game_id': game.id, 'end': end, 'camera_id': camera_id, 'scale': round(sx, 4),
+        'size_from': size_from, 'by': user.name or user.email, 'at': timezone.now().isoformat(),
+    }
+    job.calibration = {**cal, 'applied': [*(cal.get('applied') or []), entry]}
+    job.save(update_fields=['calibration', 'updated_at'])
+
+    out = {
+        'applied': entry,
+        'camera_reproj_error_cm': round(saved.reproj_error_cm, 2),
+        'camera_loo_error_cm': saved.loo_error_cm,
+        'reanalysing': False,
+    }
+    if body.get('reanalyse'):
+        segs = [sid for sid in ((game.analysis or {}).get('segments') or {})
+                if any(s['id'] == sid for s in (game.segments or []))]
+        try:
+            services.start_analysis(game, segment_ids=segs or None, full=True)
+            out['reanalysing'] = True
+        except GameError as exc:
+            out['reanalyse_error'] = str(exc)
+    return out
 
 
 def save_probes(job, raw):

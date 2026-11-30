@@ -22,6 +22,9 @@ import CourtDiagram from '@/components/CourtDiagram';
 
 type Points = Record<string, [number, number]>; // camera-view key -> pixel
 
+const LOUPE = 200; // px on screen
+const LOUPE_ZOOM = 4;
+
 function quality(cm: number) {
   if (cm <= 10) return { label: 'Good', cls: 'good' };
   if (cm <= 25) return { label: 'Usable', cls: 'ok' };
@@ -38,7 +41,9 @@ export default function CalibratePage() {
   const [frameError, setFrameError] = useState<string | null>(null);
   const [points, setPoints] = useState<Points>({});
   const [current, setCurrent] = useState(VIEW_ANCHORS[0].key);
-  const [saved, setSaved] = useState<{ method: string; cm: number } | null>(null);
+  const [saved, setSaved] = useState<{ method: string; cm: number; loo?: number | null } | null>(null);
+  const loupeRef = useRef<HTMLCanvasElement>(null);
+  const [hover, setHover] = useState<{ x: number; y: number; left: number; top: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [overlayTick, setOverlayTick] = useState(0);
   const imgRef = useRef<HTMLImageElement>(null);
@@ -72,7 +77,7 @@ export default function CalibratePage() {
           pts[fromAbsolute(abs, end)] = px;
         });
         setPoints(pts);
-        setSaved({ method: calibration.method, cm: calibration.reproj_error_cm });
+        setSaved({ method: calibration.method, cm: calibration.reproj_error_cm, loo: calibration.loo_error_cm });
       })
       .catch(() => {});
   }, [camId, end]);
@@ -130,6 +135,51 @@ export default function CalibratePage() {
     advance(pts);
   };
 
+  // 4x magnifier around the cursor, drawn from the full-resolution still.
+  const handleHover = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!frame) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const fx = (e.clientX - rect.left) / rect.width;
+    const fy = (e.clientY - rect.top) / rect.height;
+    setHover({ x: fx * frame.w, y: fy * frame.h, left: fx, top: fy });
+  };
+
+  useEffect(() => {
+    const c = loupeRef.current;
+    const img = imgRef.current;
+    if (!c || !img || !hover || !frame) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    const src = LOUPE / LOUPE_ZOOM; // image pixels shown across the loupe
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, LOUPE, LOUPE);
+    ctx.drawImage(img, hover.x - src / 2, hover.y - src / 2, src, src, 0, 0, LOUPE, LOUPE);
+    // Placed points inside the loupe, so a re-click can be lined up exactly.
+    ctx.strokeStyle = '#bed95b';
+    ctx.lineWidth = 2;
+    Object.values(points).forEach(([px, py]) => {
+      const lx = (px - (hover.x - src / 2)) * LOUPE_ZOOM;
+      const ly = (py - (hover.y - src / 2)) * LOUPE_ZOOM;
+      if (lx < -8 || ly < -8 || lx > LOUPE + 8 || ly > LOUPE + 8) return;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 6, 0, Math.PI * 2);
+      ctx.stroke();
+    });
+    ctx.strokeStyle = '#f28a24';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(LOUPE / 2, 0);
+    ctx.lineTo(LOUPE / 2, LOUPE / 2 - 6);
+    ctx.moveTo(LOUPE / 2, LOUPE / 2 + 6);
+    ctx.lineTo(LOUPE / 2, LOUPE);
+    ctx.moveTo(0, LOUPE / 2);
+    ctx.lineTo(LOUPE / 2 - 6, LOUPE / 2);
+    ctx.moveTo(LOUPE / 2 + 6, LOUPE / 2);
+    ctx.lineTo(LOUPE, LOUPE / 2);
+    ctx.stroke();
+  }, [hover, frame, points]);
+
   const removePoint = (key: string) => {
     const pts = { ...points };
     delete pts[key];
@@ -146,9 +196,11 @@ export default function CalibratePage() {
     setBusy(true);
     try {
       const res = await saveCalibration(camId, anchors, 'manual');
-      setSaved({ method: res.method, cm: res.reproj_error_cm });
+      setSaved({ method: res.method, cm: res.reproj_error_cm, loo: res.loo_error_cm });
       const q = quality(res.reproj_error_cm);
-      toast.success(`Calibration saved · ${res.reproj_error_cm} cm error`, { description: q.label });
+      toast.success(`Calibration saved · ${res.reproj_error_cm} cm fit error`, {
+        description: res.loo_error_cm != null ? `${q.label}. Leave-one-out: ${res.loo_error_cm} cm (the honest figure).` : `${q.label}. Add a 5th point to get a leave-one-out error.`,
+      });
       loadGame();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not save calibration');
@@ -231,6 +283,7 @@ export default function CalibratePage() {
             {saved && q && (
               <>
                 {' '}· saved ({saved.method}) <b className={`calib-q ${q.cls}`}>{saved.cm} cm</b>
+                {saved.loo != null && <> · leave-one-out <b>{saved.loo} cm</b></>}
               </>
             )}
           </p>
@@ -282,7 +335,13 @@ export default function CalibratePage() {
                 <>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img ref={imgRef} src={frame.url} alt={`Still from ${END_LABEL[end]} camera`} />
-                  <svg viewBox={`0 0 ${frame.w} ${frame.h}`} onClick={handleClick} role="presentation">
+                  <svg
+                    viewBox={`0 0 ${frame.w} ${frame.h}`}
+                    onClick={handleClick}
+                    onMouseMove={handleHover}
+                    onMouseLeave={() => setHover(null)}
+                    role="presentation"
+                  >
                     {VIEW_ANCHORS.map((a, i) => {
                       const pt = points[a.key];
                       if (!pt) return null;
@@ -297,13 +356,26 @@ export default function CalibratePage() {
                       );
                     })}
                   </svg>
+                  <canvas
+                    ref={loupeRef}
+                    width={LOUPE}
+                    height={LOUPE}
+                    className="calib-loupe"
+                    aria-hidden="true"
+                    style={{
+                      display: hover ? 'block' : 'none',
+                      // Sit beside the cursor, flipping sides near the edges so it never covers the target.
+                      left: hover ? (hover.left > 0.6 ? `calc(${hover.left * 100}% - ${LOUPE + 24}px)` : `calc(${hover.left * 100}% + 24px)`) : 0,
+                      top: hover ? (hover.top > 0.6 ? `calc(${hover.top * 100}% - ${LOUPE + 24}px)` : `calc(${hover.top * 100}% + 24px)`) : 0,
+                    }}
+                  />
                 </>
               ) : (
                 <span className="muted">{frameError ?? (streaming ? 'Grabbing a frame…' : 'No video yet')}</span>
               )}
             </div>
             <p className="muted calib-tip">
-              Click exactly on the outside edge where the lines meet. Zoom the browser for precision. Re-click a point in the list to move it.
+              Click exactly on the outside edge where the lines meet. The magnifier beside the cursor shows the exact pixel. Re-click a point in the list to move it. Five or more points give a leave-one-out error, the figure to trust.
             </p>
           </section>
 

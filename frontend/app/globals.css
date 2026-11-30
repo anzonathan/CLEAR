@@ -2085,3 +2085,11 @@ body { background: var(--paper); }
 .feed-players div { display: flex; gap: 6px; }
 .feed-players dt { font-weight: 600; }
 .feed-players dd { margin: 0; }
+
+/* Calibration magnifier and annotator "Use for camera" */
+.calib-loupe { position: absolute; width: 200px; height: 200px; border-radius: 12px; border: 2px solid var(--surface); box-shadow: var(--shadow-2); pointer-events: none; image-rendering: pixelated; z-index: 2; }
+.ann-use { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+.ann-use h4 { margin: 0; }
+.ann-use-target { display: flex; flex-wrap: wrap; gap: 6px; }
+.ann-use-target select { flex: 1 1 140px; min-height: 32px; border: 1px solid var(--border); border-radius: 8px; background: var(--white); padding: 0 8px; font: 500 12px 'DM Sans'; color: var(--text); }
+.ann-applied { list-style: none; margin: 0; padding: 0; font: 11px ui-monospace, Menlo, monospace; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }

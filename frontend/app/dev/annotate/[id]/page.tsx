@@ -7,6 +7,8 @@ import { toast } from 'sonner';
 import {
   annotationExportUrl,
   annotationFrameUrl,
+  applyAnnotationCalibration,
+  getDevGames,
   getAnnotationJob,
   saveAnnotationCalibration,
   saveAnnotationLabels,
@@ -18,9 +20,12 @@ import {
   AnnotationJob,
   AnnotationProbe,
   Bbox,
+  DevGame,
+  GameEnd,
   StrokeLabel,
   StrokeType,
 } from '@/lib/api';
+import { END_LABEL } from '@/lib/game-format';
 
 type Mode = 'players' | 'calib' | 'probe' | 'strokes';
 const STROKE_KEYS: Record<string, StrokeType> = { f: 'forehand', b: 'backhand', o: 'overhead' };
@@ -893,6 +898,17 @@ export default function AnnotatorPage() {
                 <p className="ann-mono">{c.message ?? 'No homography yet.'}</p>
               )}
               <p className="ann-keys">Report the leave-one-out and check errors. The fit residual is optimistic.</p>
+              {c.ok && (
+                <UseForCamera
+                  jobId={job.id}
+                  source={job.source}
+                  applied={c.applied ?? []}
+                  onApplied={(entry) => {
+                    calib.current = { ...calib.current, applied: [...(calib.current.applied ?? []), entry] };
+                    rerender();
+                  }}
+                />
+              )}
             </section>
           )}
 
@@ -928,6 +944,97 @@ export default function AnnotatorPage() {
           )}
         </aside>
       </div>
+    </div>
+  );
+}
+
+/** Send this fit to a game end's camera: the live feed uses it at once, analysis from the next run. */
+function UseForCamera({
+  jobId,
+  source,
+  applied,
+  onApplied,
+}: {
+  jobId: string;
+  source: AnnotationJob['source'];
+  applied: NonNullable<AnnotationCalibration['applied']>;
+  onApplied: (entry: NonNullable<AnnotationCalibration['applied']>[number]) => void;
+}) {
+  const fromClip = source.kind === 'clip' && !!source.game_id && !!source.end;
+  const [games, setGames] = useState<DevGame[] | null>(null);
+  const [gameId, setGameId] = useState('');
+  const [end, setEnd] = useState<GameEnd>('end_a');
+  const [reanalyse, setReanalyse] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (fromClip) return;
+    getDevGames()
+      .then((gs) => setGames(gs.filter((g) => g.ends.end_a.camera || g.ends.end_b.camera)))
+      .catch(() => setGames([]));
+  }, [fromClip]);
+
+  const apply = async () => {
+    setBusy(true);
+    try {
+      const res = await applyAnnotationCalibration(jobId, fromClip ? { reanalyse } : { game_id: gameId, end, reanalyse });
+      onApplied({ ...res.applied, by: 'you', at: new Date().toISOString() });
+      const loo = res.camera_loo_error_cm != null ? ` · leave-one-out ${res.camera_loo_error_cm} cm` : '';
+      toast.success(`Saved to ${END_LABEL[res.applied.end]} camera${loo}`, {
+        description: res.reanalysing
+          ? 'Re-analysing the recording with it now.'
+          : res.reanalyse_error ?? 'The live feed uses it now; analysis uses it from the next run.',
+      });
+    } catch (err) {
+      toast.error('Could not save to the camera', { description: (err as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="ann-use">
+      <h4>Use for camera</h4>
+      <p className="ann-keys">
+        Saves these points as the camera&apos;s calibration. A streaming camera switches to it at once; analysis uses it from the next run.
+        Only valid while the phone has not moved. Point names are court positions: for both ends of one game, call the same physical
+        baseline &ldquo;far&rdquo;.
+      </p>
+      {fromClip ? (
+        <p className="ann-mono">Target: {END_LABEL[source.end as GameEnd]} of this clip&apos;s game.</p>
+      ) : (
+        <div className="ann-use-target">
+          <select value={gameId} onChange={(e) => setGameId(e.target.value)} aria-label="Game">
+            <option value="">{games === null ? 'Loading games…' : 'Choose a game…'}</option>
+            {(games ?? []).map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.title || g.players.map((p) => p?.name ?? '?').join(' vs ')} · {new Date(g.scheduled_at).toLocaleDateString()}
+              </option>
+            ))}
+          </select>
+          <select value={end} onChange={(e) => setEnd(e.target.value as GameEnd)} aria-label="End">
+            <option value="end_a">End A</option>
+            <option value="end_b">End B</option>
+          </select>
+        </div>
+      )}
+      <label className="ann-role">
+        <span>
+          <input type="checkbox" checked={reanalyse} onChange={(e) => setReanalyse(e.target.checked)} /> Re-analyse the recording now
+        </span>
+      </label>
+      <button type="button" className="btn btn-primary dp-small" disabled={busy || (!fromClip && !gameId)} onClick={apply}>
+        {busy ? 'Saving…' : 'Save to camera'}
+      </button>
+      {applied.length > 0 && (
+        <ul className="ann-applied">
+          {applied.map((a, i) => (
+            <li key={i}>
+              {END_LABEL[a.end]} · game {a.game_id.slice(0, 6)} · ×{a.scale} · {new Date(a.at).toLocaleString()}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

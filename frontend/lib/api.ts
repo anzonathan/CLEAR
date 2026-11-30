@@ -823,6 +823,8 @@ export interface CalibrationInfo {
   anchors_px: AnchorsPx;
   reproj_error_px: number;
   reproj_error_cm: number;
+  /** Mean error refitting without each point in turn (5+ points), else null. Honest, unlike reproj_error_cm. */
+  loo_error_cm?: number | null;
 }
 
 export async function getCalibration(cameraId: string) {
@@ -830,7 +832,7 @@ export async function getCalibration(cameraId: string) {
 }
 
 export async function saveCalibration(cameraId: string, anchors_px: AnchorsPx, method = 'manual') {
-  return request<{ ok: boolean; method: string; anchors_px: AnchorsPx; reproj_error_cm: number }>(
+  return request<{ ok: boolean; method: string; anchors_px: AnchorsPx; reproj_error_cm: number; loo_error_cm?: number | null }>(
     `/api/field/cameras/${cameraId}/calibration/`,
     { method: 'POST', body: JSON.stringify({ anchors_px, method }) }
   );
@@ -926,6 +928,8 @@ export interface AnnotationCalibration {
   check_cm?: Record<string, number>;
   check_summary?: ErrorSummary | null;
   seeded_from?: string;
+  /** Cameras this fit was sent to (Use for camera). */
+  applied?: { game_id: string; end: GameEnd; camera_id: string; scale: number; size_from: string; by: string; at: string }[];
 }
 
 export interface AnnotationProbe {
@@ -1310,4 +1314,15 @@ export async function createExportLink(exportId: string, expiresDays: number, la
 
 export async function revokeExportLink(exportId: string, linkId: string) {
   return request<ExportShareLink>(`/api/dev/datasets/${exportId}/links/${linkId}/`, { method: 'DELETE' });
+}
+
+/** Use an annotation job's homography as a game end's camera calibration (live feed + next analysis). */
+export async function applyAnnotationCalibration(id: string, target: { game_id?: string; end?: GameEnd; reanalyse?: boolean }) {
+  return request<{
+    applied: { game_id: string; end: GameEnd; camera_id: string; scale: number; size_from: string };
+    camera_reproj_error_cm: number;
+    camera_loo_error_cm: number | null;
+    reanalysing: boolean;
+    reanalyse_error?: string;
+  }>(`/api/dev/annotations/${id}/apply-calibration/`, { method: 'POST', body: JSON.stringify(target) });
 }

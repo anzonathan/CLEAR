@@ -813,6 +813,7 @@ class FieldManager:
             "anchors_px": {k: list(v) for k, v in cal.anchors_px.items()},
             "reproj_error_px": round(cal.reproj_error_px, 2),
             "reproj_error_cm": round(cal.reproj_error_cm, 2),
+            "loo_error_cm": cal.loo_error_cm,
         }
 
     def _calibration_stats(self, camera_id: str) -> Dict[str, object]:

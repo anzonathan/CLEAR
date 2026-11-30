@@ -597,6 +597,14 @@ class AnnotationJobViewSet(viewsets.ModelViewSet):
         except services.GameError as exc:
             return _error(exc)
 
+    @action(detail=True, methods=['post'], url_path='apply-calibration')
+    def apply_calibration(self, request, pk=None):
+        """``{game_id?, end?, reanalyse?}``: use this job's homography as that camera's calibration."""
+        try:
+            return Response(annotations.apply_calibration(self.get_object(), request.data, request.user))
+        except services.GameError as exc:
+            return _error(exc)
+
     @action(detail=True, methods=['put'])
     def probes(self, request, pk=None):
         try:

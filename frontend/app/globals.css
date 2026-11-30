@@ -2063,3 +2063,17 @@ body { background: var(--paper); }
   .rp-court { max-width: 300px; margin: 0 auto; }
   .rp-time { margin-left: 0; width: 100%; }
 }
+
+/* Export share links */
+.xl { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; padding: 12px; border-radius: 12px; background: var(--paper); }
+.xl-warn { font-size: 12px; margin: 0; }
+.xl-new { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.xl-field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.xl-field select, .xl-field input { min-height: 32px; border: 1px solid var(--border); border-radius: 8px; background: var(--white); padding: 0 8px; font: 500 13px 'DM Sans'; color: var(--text); text-transform: none; letter-spacing: 0; }
+.xl-grow { flex: 1 1 160px; }
+.xl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.xl-list li { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 10px; background: var(--white); border: 1px solid var(--border); }
+.xl-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 12px; }
+.xl-code { display: block; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--paper); padding: 6px 8px; border-radius: 6px; overflow-wrap: anywhere; user-select: all; }
+.xl-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.xl-old { font-size: 12px; margin: 0; }

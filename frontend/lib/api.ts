@@ -1273,3 +1273,33 @@ export interface MyStats {
 export async function getMyStats() {
   return request<MyStats>('/api/games/my-stats/');
 }
+
+// No-login download links for finished dataset exports (e.g. wget on a training machine).
+export interface ExportShareLink {
+  id: string;
+  label: string;
+  /** Site-relative; prefix with window.location.origin for a full URL. */
+  path: string;
+  created_by: string | null;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  active: boolean;
+  download_count: number;
+  last_used_at: string | null;
+}
+
+export async function getExportLinks(exportId: string) {
+  return request<ExportShareLink[]>(`/api/dev/datasets/${exportId}/links/`);
+}
+
+export async function createExportLink(exportId: string, expiresDays: number, label?: string) {
+  return request<ExportShareLink>(`/api/dev/datasets/${exportId}/links/`, {
+    method: 'POST',
+    body: JSON.stringify({ expires_days: expiresDays, label }),
+  });
+}
+
+export async function revokeExportLink(exportId: string, linkId: string) {
+  return request<ExportShareLink>(`/api/dev/datasets/${exportId}/links/${linkId}/`, { method: 'DELETE' });
+}

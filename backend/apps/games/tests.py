@@ -1033,3 +1033,74 @@ class ReplayStatsTests(TestCase):
         b = str(self.b.id)
         resp = c.post('/api/dev/games/G1/replay/end_a/players/', {'spans': [{'from_frame': 0, 'p1': b, 'p2': str(self.a.id)}]}, format='json')
         self.assertEqual(resp.status_code, 200)
+
+
+class ExportShareLinkTests(TestCase):
+    """No-login download links for finished dataset exports."""
+
+    def setUp(self):
+        from .models import DatasetExport
+
+        User = get_user_model()
+        self.dev = User.objects.create_user(email='sl-dev@example.com', password='x', name='Dev', role='developer')
+        self.player = User.objects.create_user(email='sl-p@example.com', password='x', name='P')
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name)
+        self.export = DatasetExport.objects.create(name='batch 1', created_by=self.dev, clips=[], status='done')
+        (self.data_dir / 'exports').mkdir()
+        self.zip_bytes = b'PK' + bytes(range(256)) * 40
+        (self.data_dir / 'exports' / f'{self.export.id}.zip').write_bytes(self.zip_bytes)
+        p = mock.patch('apps.games.services.get_field_manager', return_value=SimpleNamespace(data_dir=str(self.data_dir)))
+        p.start()
+        self.addCleanup(p.stop)
+        self.client = APIClient()
+        self.client.force_authenticate(self.dev)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def url(self, suffix=''):
+        return f'/api/dev/datasets/{self.export.id}/links/{suffix}'
+
+    def test_create_download_revoke(self):
+        resp = self.client.post(self.url(), {'expires_days': 3, 'label': 'Colab'}, format='json')
+        self.assertEqual(resp.status_code, 201, resp.content)
+        link = resp.json()
+        self.assertTrue(link['active'])
+        self.assertTrue(link['path'].startswith('/api/share/datasets/'))
+
+        anon = APIClient()  # no login, no cookies
+        r = anon.get(link['path'])
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(b''.join(r.streaming_content), self.zip_bytes)
+        self.assertIn('attachment;', r['Content-Disposition'])
+        r = anon.get(link['path'].rstrip('/'))  # wget users drop the slash
+        self.assertEqual(r.status_code, 200)
+
+        r = anon.get(link['path'], HTTP_RANGE='bytes=100-199')  # resumed chunk: not a new download
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(b''.join(r.streaming_content), self.zip_bytes[100:200])
+        listed = self.client.get(self.url()).json()
+        self.assertEqual(listed[0]['download_count'], 2)
+
+        self.assertEqual(self.client.delete(self.url(f"{link['id']}/")).status_code, 200)
+        self.assertEqual(anon.get(link['path']).status_code, 404)
+
+    def test_expired_and_unknown(self):
+        from django.utils import timezone
+
+        from .models import ExportShareLink
+
+        link = ExportShareLink.objects.create(export=self.export, expires_at=timezone.now() - timedelta(minutes=1))
+        anon = APIClient()
+        self.assertEqual(anon.get(f'/api/share/datasets/{link.token}/').status_code, 404)
+        self.assertEqual(anon.get('/api/share/datasets/' + 'x' * 43 + '/').status_code, 404)
+
+    def test_only_developers_and_finished_exports(self):
+        c = APIClient()
+        c.force_authenticate(self.player)
+        self.assertEqual(c.post(self.url(), {}, format='json').status_code, 403)
+        self.assertEqual(self.client.post(self.url(), {'expires_days': 365}, format='json').status_code, 400)
+        self.export.status = 'running'
+        self.export.save()
+        self.assertEqual(self.client.post(self.url(), {}, format='json').status_code, 409)

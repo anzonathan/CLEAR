@@ -277,3 +277,40 @@ class AnnotationJob(models.Model):
 
     def __str__(self):
         return self.name or f'Annotation {self.id}'
+
+
+def generate_share_token():
+    """Unguessable token for a public download link (256 bits)."""
+    return secrets.token_urlsafe(32)
+
+
+class ExportShareLink(models.Model):
+    """A no-login download link for one finished dataset export, e.g. for a training machine.
+
+    Anyone with the URL can download until it expires or is revoked.
+    """
+
+    id = models.CharField(max_length=32, primary_key=True, default=generate_id)
+    export = models.ForeignKey(DatasetExport, on_delete=models.CASCADE, related_name='share_links')
+    token = models.CharField(max_length=64, unique=True, default=generate_share_token)
+    label = models.CharField(max_length=120, blank=True)
+    created_by = models.ForeignKey(
+        'users.User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    download_count = models.PositiveIntegerField(default=0)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'export_share_links'
+        ordering = ['-created_at']
+
+    def is_active(self, now=None):
+        from django.utils import timezone
+
+        return self.revoked_at is None and self.expires_at > (now or timezone.now())
+
+    def __str__(self):
+        return self.label or f'Link to {self.export_id}'

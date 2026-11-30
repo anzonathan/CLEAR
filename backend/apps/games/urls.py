@@ -1,8 +1,8 @@
 from rest_framework.routers import DefaultRouter
 
-from django.urls import path
+from django.urls import path, re_path
 
-from .views import AnnotationJobViewSet, DatasetAnalysisViewSet, DatasetExportViewSet, DevGameViewSet, GameViewSet, StreamLiveView, StreamSettingsView
+from .views import AnnotationJobViewSet, ExportShareDownloadView, DatasetAnalysisViewSet, DatasetExportViewSet, DevGameViewSet, GameViewSet, StreamLiveView, StreamSettingsView
 
 router = DefaultRouter()
 router.register('games', GameViewSet, basename='games')
@@ -12,6 +12,7 @@ router.register('dev/dataset-analyses', DatasetAnalysisViewSet, basename='dev-da
 router.register('dev/annotations', AnnotationJobViewSet, basename='dev-annotations')
 
 urlpatterns = [
+    re_path(r'^share/datasets/(?P<token>[A-Za-z0-9_-]{20,64})/?$', ExportShareDownloadView.as_view(), name='export-share-download'),
     path('dev/stream-settings/', StreamSettingsView.as_view(), name='stream-settings'),
     path('dev/stream-settings/live/', StreamLiveView.as_view(), name='stream-live'),
 ] + router.urls

@@ -1,12 +1,13 @@
 """Game views: players schedule and film games; developers watch and analyse them."""
 
 import re
-from django.db.models import Q
+from datetime import timedelta
+from django.db.models import F, Q
 from django.http import FileResponse, Http404, HttpResponse
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from apps.connections.models import Connection
@@ -17,7 +18,7 @@ from apps.field.views import get_field_manager
 from . import annotations, checklist, dataset_analysis, datasets, media, replay, services
 from rest_framework.views import APIView
 
-from .models import AnnotationJob, DatasetAnalysis, DatasetExport, Game, StreamSettings
+from .models import AnnotationJob, DatasetAnalysis, DatasetExport, ExportShareLink, Game, StreamSettings
 from .serializers import (
     AnnotationJobListSerializer,
     AnnotationJobSerializer,
@@ -382,6 +383,41 @@ class DatasetExportViewSet(viewsets.ModelViewSet):
         name = f"clear-dataset-{export.created_at:%Y%m%d-%H%M}-{export.id[:6]}.zip"
         return FileResponse(open(path, 'rb'), as_attachment=True, filename=name, content_type='application/zip')
 
+    @action(detail=True, methods=['get', 'post'])
+    def links(self, request, pk=None):
+        """GET: this export's share links. POST ``{expires_days?, label?}``: a new no-login download link."""
+        export = self.get_object()
+        if request.method == 'POST':
+            body = request.data if isinstance(request.data, dict) else {}
+            try:
+                days = int(body.get('expires_days', 7))
+            except (TypeError, ValueError):
+                return Response({'error': 'expires_days must be a whole number.'}, status=400)
+            if not 1 <= days <= 90:
+                return Response({'error': 'Links can last 1 to 90 days.'}, status=400)
+            try:
+                ready = export.status == 'done' and datasets.export_path(export).exists()
+            except services.GameError as exc:
+                return _error(exc)
+            if not ready:
+                return Response({'error': 'Only a finished export can be shared.'}, status=409)
+            link = ExportShareLink.objects.create(
+                export=export, created_by=request.user, label=str(body.get('label') or '').strip()[:120],
+                expires_at=timezone.now() + timedelta(days=days),
+            )
+            return Response(_link_data(link), status=status.HTTP_201_CREATED)
+        return Response([_link_data(link) for link in export.share_links.select_related('created_by')])
+
+    @action(detail=True, methods=['delete'], url_path=r'links/(?P<link_id>[A-Za-z0-9_-]{1,32})')
+    def revoke_link(self, request, pk=None, link_id=None):
+        link = ExportShareLink.objects.filter(export=self.get_object(), id=link_id).first()
+        if link is None:
+            raise Http404
+        if link.revoked_at is None:
+            link.revoked_at = timezone.now()
+            link.save(update_fields=['revoked_at'])
+        return Response(_link_data(link))
+
     @action(detail=False, methods=['get'])
     def defaults(self, request):
         return Response(datasets.selection_options())
@@ -649,3 +685,52 @@ class StreamLiveView(APIView):
                     owners[cam_id] = {'game_id': g.id, 'game_status': g.status, 'pair': pair, 'end': end, 'player': user.name if user else None}
         rows = [{'camera_id': cid, **owners.get(cid, {}), **st} for cid, st in stats.items()]
         return Response({'cameras': rows})
+
+
+def _link_data(link):
+    return {
+        'id': link.id,
+        'label': link.label,
+        'path': f'/api/share/datasets/{link.token}/',
+        'created_by': link.created_by.name if link.created_by else None,
+        'created_at': link.created_at,
+        'expires_at': link.expires_at,
+        'revoked_at': link.revoked_at,
+        'active': link.is_active(),
+        'download_count': link.download_count,
+        'last_used_at': link.last_used_at,
+    }
+
+
+class ExportShareDownloadView(APIView):
+    """Public download of a shared export: no login, so wget/curl on a training machine works.
+
+    Supports HTTP Range so large downloads can resume (``wget -c``). Unknown, revoked and
+    expired links all answer 404 so a token cannot be probed.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request, token=None):
+        link = ExportShareLink.objects.select_related('export').filter(token=token).first()
+        if link is None or not link.is_active() or link.export.status != 'done':
+            return HttpResponse('This link is invalid, expired or revoked.', status=404, content_type='text/plain')
+        try:
+            path = datasets.export_path(link.export)
+        except services.GameError as exc:
+            return HttpResponse(str(exc), status=exc.status, content_type='text/plain')
+        if not path.exists():
+            return HttpResponse('The export file is no longer on the server.', status=404, content_type='text/plain')
+        rng = request.headers.get('Range', '').strip()
+        if not rng or rng.startswith('bytes=0-'):
+            # Count fresh downloads, not every resumed chunk.
+            ExportShareLink.objects.filter(id=link.id).update(
+                download_count=F('download_count') + 1, last_used_at=timezone.now()
+            )
+        resp = media.ranged_file_response(request, path, content_type='application/zip')
+        e = link.export
+        resp['Content-Disposition'] = f'attachment; filename="clear-dataset-{e.created_at:%Y%m%d-%H%M}-{e.id[:6]}-v{e.version}.zip"'
+        resp['Cache-Control'] = 'private, no-store'
+        resp['X-Robots-Tag'] = 'noindex'
+        return resp

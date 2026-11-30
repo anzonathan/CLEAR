@@ -18,6 +18,7 @@ import {
   GameEnd,
 } from '@/lib/api';
 import { END_LABEL, formatWhen } from '@/lib/game-format';
+import ExportLinks from '@/components/ExportLinks';
 
 const ENDS: GameEnd[] = ['end_a', 'end_b'];
 
@@ -93,6 +94,7 @@ export default function DataPrepPage() {
   const [name, setName] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [sharing, setSharing] = useState<string | null>(null);
 
   const loadGames = useCallback(
     () =>
@@ -412,6 +414,16 @@ export default function DataPrepPage() {
                             Download ZIP
                           </a>
                         )}
+                        {e.status === 'done' && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost dp-small"
+                            aria-expanded={sharing === e.id}
+                            onClick={() => setSharing((cur) => (cur === e.id ? null : e.id))}
+                          >
+                            Share link
+                          </button>
+                        )}
                         <Link className="btn btn-ghost dp-small" href={`/dev/annotate?export=${e.id}`}>
                           Annotate
                         </Link>
@@ -429,6 +441,9 @@ export default function DataPrepPage() {
                           </button>
                         )}
                       </div>
+                      {sharing === e.id && e.status === 'done' && (
+                        <ExportLinks exportId={e.id} fileName={`clear-dataset-${e.id.slice(0, 6)}.zip`} />
+                      )}
                     </li>
                   ))}
                 </ul>

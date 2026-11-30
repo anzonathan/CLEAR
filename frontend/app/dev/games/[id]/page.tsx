@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
@@ -22,6 +22,47 @@ import { CameraFeed, LiveCourt } from '@/components/LiveFeeds';
 import VideoTrimmer from '@/components/VideoTrimmer';
 import Replay from '@/components/Replay';
 import PlayerStats from '@/components/PlayerStats';
+
+/** Recording preview (scrub and trim) and the post-analysis replay share one spot, switched by tabs. */
+function RecordingTabs({ game, setGame }: { game: DevGame; setGame: React.Dispatch<React.SetStateAction<DevGame | null>> }) {
+  const hasReplay = game.analysis_status === 'done';
+  const [tab, setTab] = useState<'preview' | 'replay'>(hasReplay ? 'replay' : 'preview');
+  const active = hasReplay ? tab : 'preview';
+  const paneRef = useRef<HTMLDivElement>(null);
+  // Pause the video of the hidden tab so only one plays.
+  useEffect(() => {
+    paneRef.current?.querySelectorAll<HTMLElement>('[data-tab]').forEach((el) => {
+      if (el.dataset.tab !== active) el.querySelectorAll('video').forEach((v) => v.pause());
+    });
+  }, [active]);
+  if (!game.recorded) return null;
+  return (
+    <div className="rec-tabs" ref={paneRef}>
+      {hasReplay && (
+        <div className="segmented rec-tabs-bar" role="tablist" aria-label="Recording view">
+          {(['replay', 'preview'] as const).map((t) => (
+            <button key={t} type="button" role="tab" aria-selected={active === t} className={active === t ? 'active' : ''} onClick={() => setTab(t)}>
+              {t === 'replay' ? 'Replay' : 'Recording preview'}
+            </button>
+          ))}
+        </div>
+      )}
+      <div data-tab="preview" role="tabpanel" hidden={active !== 'preview'}>
+        <VideoTrimmer game={game} onGameChange={setGame} />
+      </div>
+      {hasReplay && (
+        <div data-tab="replay" role="tabpanel" className="panel" hidden={active !== 'replay'}>
+          <Replay
+            key={`${game.analysis?.finished_at ?? ''}-${Object.keys(game.analysis?.segments ?? {}).join(',')}`}
+            scope="dev"
+            gameId={game.id}
+            onStats={(st) => setGame((g) => (g ? { ...g, player_stats: st } : g))}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
 
 const ENDS: GameEnd[] = ['end_a', 'end_b'];
 
@@ -369,20 +410,9 @@ export default function DevGamePage() {
             </button>
           </div>
           {game.analysis_status === 'failed' && <p className="form-error">{game.analysis?.error ?? 'Analysis failed.'}</p>}
-          {game.recorded > 0 && <VideoTrimmer game={game} onGameChange={setGame} />}
+          <RecordingTabs game={game} setGame={setGame} />
           {game.analysis_status === 'done' && (
             <>
-              <div className="panel">
-                <div className="section-heading">
-                  <h3>Replay</h3>
-                </div>
-                <Replay
-                  key={`${game.analysis?.finished_at ?? ''}-${Object.keys(game.analysis?.segments ?? {}).join(',')}`}
-                  scope="dev"
-                  gameId={game.id}
-                  onStats={(st) => setGame((g) => (g ? { ...g, player_stats: st } : g))}
-                />
-              </div>
               <div className="panel">
                 <div className="section-heading">
                   <h3>Player stats</h3>

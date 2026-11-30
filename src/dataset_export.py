@@ -14,6 +14,8 @@ calibration, the pipeline analysis and all game metadata. Layout::
     clips/<clip_id>/meta.json         game, players, camera, range, calibration, sources
     clips/<clip_id>/calibration.json  camera calibration as saved on the server
     clips/<clip_id>/analysis/...      pipeline outputs when this exact range was analysed
+    clips/<clip_id>/labels/...        ground truth from the annotator: gt.txt (MOT player boxes),
+                                      strokes.json (swing labels), labels.json, calibration.json
     roboflow/data.yaml                class names for the YOLO labels
     roboflow/images/<clip_id>_f<frame>.jpg
     roboflow/labels/<clip_id>_f<frame>.txt   YOLO pre-labels (normalised cx cy w h)
@@ -68,6 +70,7 @@ CLIP_COLUMNS = [
     "clip_id", "label", "game_id", "game_title", "players", "court_mode", "end", "camera_id",
     "segment_id", "start_s", "end_s", "start_frame", "end_frame", "fps", "width", "height",
     "frames_sampled", "raw", "overlay", "overlay_source", "analysis", "calibrated",
+    "gt_done_frames", "gt_strokes", "gt_strokes_done",
 ]
 FRAME_COLUMNS = ["image", "clip_id", "frame_idx", "clip_frame", "t_s", "t_clip_s", "game_id", "end", "labels"]
 
@@ -342,7 +345,8 @@ def build_dataset(
 
         {clip_id, label, start_s, end_s, raw_path, live_overlay_path,
          analysis_dir, analysis_overlay_path, analysis_overlay_start_frame,
-         calibration_path, meta: {...game / camera metadata...}}
+         calibration_path, meta: {...game / camera metadata...},
+         labels: {file name: text} | None, label_summary: {...} | None}
 
     ``analysis_dir`` is set only when its run covers exactly this clip's range.
     ``analysis_overlay_start_frame`` is the source frame the analysis overlay video starts at.
@@ -431,6 +435,14 @@ def build_dataset(
                         entry["calibration"] = json.loads(cal_path.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         entry["calibration"] = None
+
+                entry["labels"] = None
+                labels = clip.get("labels") or {}
+                if labels:
+                    for name, text in labels.items():
+                        zf.writestr(f"{prefix}/labels/{name}", text)
+                    entry["labels"] = f"{prefix}/labels"
+                entry.update(clip.get("label_summary") or {})
 
                 entry["analysis"] = None
                 adir = Path(clip["analysis_dir"]) if clip.get("analysis_dir") else None

@@ -14,13 +14,15 @@ from apps.users.permissions import IsAdminOrDeveloper
 
 from apps.field.views import get_field_manager
 
-from . import annotations, datasets, media, services
+from . import annotations, checklist, dataset_analysis, datasets, media, services
 from rest_framework.views import APIView
 
-from .models import AnnotationJob, DatasetExport, Game, StreamSettings
+from .models import AnnotationJob, DatasetAnalysis, DatasetExport, Game, StreamSettings
 from .serializers import (
     AnnotationJobListSerializer,
     AnnotationJobSerializer,
+    DatasetAnalysisListSerializer,
+    DatasetAnalysisSerializer,
     DatasetExportSerializer,
     DevGameSerializer,
     GameCreateSerializer,
@@ -337,6 +339,31 @@ class DatasetExportViewSet(viewsets.ModelViewSet):
     def defaults(self, request):
         return Response(datasets.selection_options())
 
+    @action(detail=True, methods=['get'])
+    def checklist(self, request, pk=None):
+        """Per clip: analysed / calibrated / boxes / strokes, what the ZIP holds, what changed since."""
+        try:
+            return Response(checklist.export_checklist(self.get_object()))
+        except services.GameError as exc:
+            return _error(exc)
+
+    @action(detail=True, methods=['post'])
+    def reexport(self, request, pk=None):
+        """Rebuild this export as a new version with the same clips and options."""
+        try:
+            new, dropped = checklist.reexport(request.user, self.get_object())
+        except services.GameError as exc:
+            return _error(exc)
+        return Response({**self.get_serializer(new).data, 'dropped_clips': dropped}, status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=True, methods=['get'])
+    def runs(self, request, pk=None):
+        """Analysed runs inside this export (to pick a dataset for post-analysis)."""
+        try:
+            return Response(dataset_analysis.export_runs(self.get_object()))
+        except services.GameError as exc:
+            return _error(exc)
+
     @action(detail=False, methods=['post'])
     def analyze(self, request):
         """``{clips: [...]}``: analyse the selected clips, one background run per game."""
@@ -346,6 +373,60 @@ class DatasetExportViewSet(viewsets.ModelViewSet):
         except services.GameError as exc:
             return _error(exc)
         return Response(res, status=status.HTTP_202_ACCEPTED)
+
+
+class DatasetAnalysisViewSet(viewsets.ModelViewSet):
+    """Post-analysis: re-run movement and stroke analysis on runs from an export, with new settings."""
+
+    permission_classes = [IsAuthenticated, IsAdminOrDeveloper]
+    http_method_names = ['get', 'post', 'delete']
+
+    def get_queryset(self):
+        qs = DatasetAnalysis.objects.select_related('created_by', 'export')
+        export = self.request.query_params.get('export')
+        return qs.filter(export_id=export) if export else qs
+
+    def get_serializer_class(self):
+        return DatasetAnalysisListSerializer if self.action == 'list' else DatasetAnalysisSerializer
+
+    def list(self, request, *args, **kwargs):
+        dataset_analysis.reap_orphans()
+        return super().list(request, *args, **kwargs)
+
+    def create(self, request, *args, **kwargs):
+        """``{export_id, run_ids?: [...], settings?: {movement, strokes, handedness}, name?}`` -> queued analysis."""
+        body = request.data if isinstance(request.data, dict) else {}
+        export = DatasetExport.objects.filter(id=body.get('export_id')).first()
+        if export is None:
+            return Response({'error': 'Unknown export.'}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            a = dataset_analysis.create_analysis(
+                request.user, export, body.get('run_ids'), body.get('settings'), body.get('name', ''),
+            )
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(DatasetAnalysisSerializer(a).data, status=status.HTTP_202_ACCEPTED)
+
+    def destroy(self, request, *args, **kwargs):
+        try:
+            dataset_analysis.delete_analysis(self.get_object())
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=['get'])
+    def download(self, request, pk=None):
+        """Full result JSON, including every detected stroke."""
+        a = self.get_object()
+        path = dataset_analysis.result_path(a) if a.status == 'done' else None
+        if path is None or not path.exists():
+            raise Http404
+        name = f"clear-analysis-{a.created_at:%Y%m%d-%H%M}-{a.id[:6]}.json"
+        return FileResponse(open(path, 'rb'), as_attachment=True, filename=name, content_type='application/json')
+
+    @action(detail=False, methods=['get'])
+    def defaults(self, request):
+        return Response(dataset_analysis.settings_schema())
 
 
 class AnnotationJobViewSet(viewsets.ModelViewSet):
@@ -363,11 +444,16 @@ class AnnotationJobViewSet(viewsets.ModelViewSet):
         return super().list(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
-        """``{export_id, options}`` or ``{clips: [...], options}`` -> one queued job per clip."""
+        """``{export_id, clips?, options}`` or ``{clips: [...], options}`` -> one queued job per clip.
+
+        With ``export_id``, ``clips`` limits the jobs to some of the export's clips.
+        """
         body = request.data if isinstance(request.data, dict) else {}
         try:
             if body.get('export_id'):
-                jobs = annotations.create_from_export(request.user, str(body['export_id']), body.get('options'))
+                jobs = annotations.create_from_export(
+                    request.user, str(body['export_id']), body.get('options'), body.get('clips'),
+                )
             else:
                 jobs = annotations.create_from_clips(request.user, body.get('clips'), body.get('options'))
         except services.GameError as exc:
@@ -419,6 +505,14 @@ class AnnotationJobViewSet(viewsets.ModelViewSet):
     def calibration(self, request, pk=None):
         """``{anchors_px: {name: [u, v]}, checks_px: {...}, frame}`` -> fitted homography and errors."""
         return Response(annotations.save_calibration(self.get_object(), request.data))
+
+    @action(detail=True, methods=['put'])
+    def strokes(self, request, pk=None):
+        """``{items: [{frame, player, type}], done}``: replace the job's swing labels."""
+        try:
+            return Response(annotations.save_strokes(self.get_object(), request.data, request.user))
+        except services.GameError as exc:
+            return _error(exc)
 
     @action(detail=True, methods=['put'])
     def probes(self, request, pk=None):

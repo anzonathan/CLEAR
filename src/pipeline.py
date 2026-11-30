@@ -25,6 +25,7 @@ from src.orientation import ensure_landscape, landscape_size
 from src.score.score_engine import TennisScoreEngine
 from src.track.ball_tracker import BallState, KalmanBallTracker
 from src.track.player_tracker import PlayerTracker
+from src.strokes.stroke_detector import StrokeDetector, stroke_summary
 
 
 TRACK_BALL_FIELDS = (
@@ -98,6 +99,9 @@ class ClearPipeline:
         self._serves: List[dict] = []
         self._serves_done: set[int] = set()
         self._serving_end: str = "near"
+        # Pose-based stroke analysis; only active inside run_video (offline analysis).
+        self.pose_estimator = None
+        self.stroke_detector: Optional[StrokeDetector] = None
 
     def process_frame(
         self,
@@ -119,6 +123,7 @@ class ClearPipeline:
             calibrator=self.calibrator,
         )
         self.last_players = players
+        self._update_strokes(frame_bgr, frame_idx, players)
 
         new_bounce = self.bounce_judge.update(
             ball_history=self.ball_tracker.history,
@@ -273,6 +278,7 @@ class ClearPipeline:
 
         self._load_gt(in_path)
         self.fault_events = []
+        self._start_strokes()
 
         cap = cv2.VideoCapture(str(in_path))
         if not cap.isOpened():
@@ -282,6 +288,8 @@ class ClearPipeline:
         self.fps = float(fps)
         self.ball_tracker.fps = self.fps
         self.player_tracker.fps = self.fps
+        if self.stroke_detector is not None:
+            self.stroke_detector.fps = self.fps
 
         w, h = landscape_size(
             int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
@@ -335,12 +343,55 @@ class ClearPipeline:
             json.dumps([b.to_dict() for b in self.bounce_judge.bounces], indent=2),
             encoding="utf-8",
         )
+        if self.stroke_detector is not None:
+            self.stroke_detector.save(out_path / "pose_keypoints.npz")
+        (out_path / "strokes.json").write_text(
+            json.dumps(self._strokes_list, indent=2),
+            encoding="utf-8",
+        )
         (out_path / "summary.json").write_text(
             json.dumps(report, indent=2),
             encoding="utf-8",
         )
         self.save_court_chart(out_path / "court_analytics.png")
         return report
+
+    # ------------------------------------------------------------------ strokes
+
+    def _start_strokes(self) -> None:
+        from src.strokes.pose import load_pose_estimator
+
+        self._strokes_list: List[dict] = []
+        self.pose_estimator = load_pose_estimator(self.detector.device)
+        self.stroke_detector = StrokeDetector(fps=self.fps) if self.pose_estimator is not None else None
+
+    def _update_strokes(self, frame_bgr: np.ndarray, frame_idx: int, players) -> None:
+        if self.pose_estimator is None or self.stroke_detector is None:
+            return
+        live = {pid: st for pid, st in players.items() if st.coast_frames == 0}
+        if not live:
+            return
+        try:
+            kps = self.pose_estimator.estimate(frame_bgr, {pid: st.bbox for pid, st in live.items()})
+        except Exception as exc:  # never let pose failures break line calling
+            print(f"[CLEAR] WARNING: pose estimation failed ({exc}); stroke analysis disabled.", flush=True)
+            self.pose_estimator = None
+            return
+        for pid, st in live.items():
+            self.stroke_detector.add(pid, frame_idx, kps.get(pid), st.court_half, st.court_xy_m)
+
+    def _strokes_report(self) -> Dict[str, object]:
+        if self.stroke_detector is None:
+            self._strokes_list = getattr(self, "_strokes_list", [])
+            return {"enabled": False, "count": 0, "by_player": {}}
+        strokes = self.stroke_detector.detect()
+        self._strokes_list = [st.to_dict() for st in strokes]
+        return {
+            "enabled": True,
+            "experimental": True,
+            "count": len(strokes),
+            "by_player": {str(k): v for k, v in stroke_summary(strokes).items()},
+        }
 
     def _track_row(self, frame_idx: int, ball: Optional[BallState]) -> Dict[str, object]:
         """One per-frame record of ball and player state for tracks.csv."""
@@ -374,6 +425,7 @@ class ClearPipeline:
         doubt_count = sum(1 for b in self.bounce_judge.bounces if b.in_doubt_zone)
         speeds = [s.speed_kmh for s in self.ball_tracker.history if s.speed_kmh > 5.0]
         fault_dicts = [e.to_dict() for e in self.fault_events]
+        strokes_report = self._strokes_report()
 
         return {
             "total_frames": total_frames,
@@ -410,6 +462,7 @@ class ClearPipeline:
                 if e.get("fault_type") in ("service_fault", "let")
             ],
             "players": self.player_tracker.get_summary_stats(),
+            "strokes": strokes_report,
             "score": self.score_engine.to_dict(),
             "annotated_video": video_out_path,
         }

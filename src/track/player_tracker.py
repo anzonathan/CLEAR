@@ -24,6 +24,7 @@ class PlayerState:
     conf: float = 0.9
     coast_frames: int = 0
     court_history_m: List[Tuple[float, float]] = field(default_factory=list)
+    frame_history: List[int] = field(default_factory=list)  # frame index of each court_history_m sample
 
 
 class PlayerTracker:
@@ -54,6 +55,7 @@ class PlayerTracker:
             label="P1 (NEAR)",
             court_half="near",
             candidates=near_dets,
+            frame_idx=frame_idx,
             calibrator=calibrator,
         )
         self._update_slot(
@@ -61,6 +63,7 @@ class PlayerTracker:
             label="P2 (FAR)",
             court_half="far",
             candidates=far_dets,
+            frame_idx=frame_idx,
             calibrator=calibrator,
         )
 
@@ -77,6 +80,7 @@ class PlayerTracker:
         court_half: Literal["near", "far"],
         candidates: List[PlayerDetection],
         calibrator: Optional[CourtCalibrator],
+        frame_idx: int,
     ) -> None:
         existing = self.tracks.get(player_id)
         best_det: Optional[PlayerDetection] = None
@@ -110,6 +114,7 @@ class PlayerTracker:
                 conf=best_det.conf,
                 coast_frames=0,
                 court_history_m=[(cx_m, cy_m)],
+                frame_history=[int(frame_idx)],
             )
             self.tracks[player_id] = state
             return
@@ -143,6 +148,7 @@ class PlayerTracker:
         existing.conf = best_det.conf
         existing.coast_frames = 0
         existing.court_history_m.append((cx_m, cy_m))
+        existing.frame_history.append(int(frame_idx))
 
     @staticmethod
     def _project_foot(
@@ -180,4 +186,172 @@ class PlayerTracker:
                 "zone_net_pct": round(net_pct, 1),
                 "samples": len(st.court_history_m),
             }
+            summary[st.label].update(
+                movement_stats(st.frame_history, st.court_history_m, self.fps)
+            )
         return summary
+
+
+# --------------------------------------------------------------------------- movement analytics
+
+# Court extent used for the position heatmap (metres, same frame as _project_foot clipping).
+HEATMAP_X_EDGES_M = np.arange(-2.0, 13.0 + 1e-9, 1.0)
+HEATMAP_Y_EDGES_M = np.arange(-3.5, 27.5 + 1e-9, 1.0)
+
+
+def _smooth(values: np.ndarray, k: int) -> np.ndarray:
+    """Centred moving average over about k samples.
+
+    Near the ends the window shrinks symmetrically, so steady motion is not
+    biased towards zero speed at the start and end of a track.
+    """
+    n = len(values)
+    half = k // 2
+    if half < 1 or n < 3:
+        return values
+    idx = np.arange(n)
+    h = np.minimum(half, np.minimum(idx, n - 1 - idx))
+    csum = np.concatenate([[0.0], np.cumsum(values)])
+    return (csum[idx + h + 1] - csum[idx - h]) / (2 * h + 1)
+
+
+def _runs(mask: np.ndarray) -> List[Tuple[int, int]]:
+    """(start, end_exclusive) index pairs of consecutive True values."""
+    runs: List[Tuple[int, int]] = []
+    start = None
+    for i, m in enumerate(mask):
+        if m and start is None:
+            start = i
+        elif not m and start is not None:
+            runs.append((start, i))
+            start = None
+    if start is not None:
+        runs.append((start, len(mask)))
+    return runs
+
+
+def movement_stats(
+    frames: List[int],
+    xy_m: List[Tuple[float, float]],
+    fps: float,
+    smooth_s: float = 0.3,
+    max_gap_s: float = 0.5,
+    max_valid_kmh: float = 34.0,
+    moving_kmh: float = 1.0,
+    sprint_kmh: float = 12.0,
+    min_sprint_s: float = 0.3,
+    window_s: float = 120.0,
+) -> Dict[str, object]:
+    """Player movement analytics from court-plane foot positions.
+
+    Positions are smoothed over ``smooth_s`` before differencing, because foot-point
+    jitter of a few pixels otherwise dominates the speed estimate. Steps across a
+    detection gap longer than ``max_gap_s`` or faster than ``max_valid_kmh`` are
+    treated as glitches and excluded from every statistic.
+    """
+    fps = max(1.0, float(fps))
+    empty: Dict[str, object] = {
+        "duration_s": 0.0,
+        "smoothed_distance_m": 0.0,
+        "peak_speed_kmh": 0.0,
+        "avg_moving_speed_kmh": 0.0,
+        "moving_s": 0.0,
+        "rest_s": 0.0,
+        "work_rest_ratio": None,
+        "lateral_m": 0.0,
+        "forward_back_m": 0.0,
+        "lateral_pct": 0.0,
+        "sprint_count": 0,
+        "sprint_total_s": 0.0,
+        "longest_sprint_s": 0.0,
+        "stamina_windows": [],
+        "fatigue_slope_kmh_per_min": None,
+        "heatmap": None,
+    }
+    n = min(len(frames), len(xy_m))
+    if n < 2:
+        return empty
+
+    order = np.argsort(np.asarray(frames[:n]), kind="stable")
+    t = np.asarray(frames[:n], dtype=np.float64)[order] / fps
+    pts = np.asarray(xy_m[:n], dtype=np.float64)[order]
+
+    k = max(1, int(round(smooth_s * fps)))
+    x = _smooth(pts[:, 0], k)
+    y = _smooth(pts[:, 1], k)
+
+    dt = np.diff(t)
+    dx = np.diff(x)
+    dy = np.diff(y)
+    step = np.hypot(dx, dy)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        kmh = np.where(dt > 0, step / dt * 3.6, 0.0)
+    valid = (dt > 0) & (dt <= max_gap_s) & (kmh <= max_valid_kmh)
+
+    moving = valid & (kmh >= moving_kmh)
+    resting = valid & (kmh < moving_kmh)
+    moving_s = float(dt[moving].sum())
+    rest_s = float(dt[resting].sum())
+    moving_dist = float(step[moving].sum())
+
+    lateral = float(np.abs(dx[valid]).sum())
+    fwd = float(np.abs(dy[valid]).sum())
+
+    # Sprints: runs of valid steps at or above sprint speed, lasting at least min_sprint_s.
+    sprints = []
+    for a, b in _runs(valid & (kmh >= sprint_kmh)):
+        dur = float(dt[a:b].sum())
+        if dur >= min_sprint_s:
+            sprints.append((dur, float(kmh[a:b].max())))
+
+    # Stamina: per-window speed profile; a negative slope of moving speed suggests fatigue.
+    windows = []
+    t0 = t[0]
+    step_t = t[1:]  # each step is attributed to the time it ends
+    n_win = int(np.floor((t[-1] - t0) / window_s)) + 1
+    for w in range(n_win):
+        lo, hi = t0 + w * window_s, t0 + (w + 1) * window_s
+        in_w = (step_t > lo) & (step_t <= hi) if w else (step_t >= lo) & (step_t <= hi)
+        mv = in_w & moving
+        mv_s = float(dt[mv].sum())
+        windows.append(
+            {
+                "start_s": round(lo - t0, 1),
+                "distance_m": round(float(step[in_w & valid].sum()), 2),
+                "avg_moving_speed_kmh": round(float(step[mv].sum()) / mv_s * 3.6, 2) if mv_s > 0 else 0.0,
+                "peak_speed_kmh": round(float(kmh[in_w & valid].max()), 1) if np.any(in_w & valid) else 0.0,
+                "moving_s": round(mv_s, 1),
+            }
+        )
+    slope = None
+    fit = [(wd["start_s"] / 60.0, wd["avg_moving_speed_kmh"]) for wd in windows if wd["moving_s"] > 0]
+    if len(fit) >= 2:
+        fx, fy = np.array(fit).T
+        slope = round(float(np.polyfit(fx, fy, 1)[0]), 3)
+
+    hist, _, _ = np.histogram2d(x, y, bins=[HEATMAP_X_EDGES_M, HEATMAP_Y_EDGES_M])
+    hist_pct = hist / max(1.0, hist.sum()) * 100.0
+
+    return {
+        "duration_s": round(float(t[-1] - t[0]), 1),
+        "smoothed_distance_m": round(float(step[valid].sum()), 2),
+        "peak_speed_kmh": round(float(kmh[valid].max()), 1) if np.any(valid) else 0.0,
+        "avg_moving_speed_kmh": round(moving_dist / moving_s * 3.6, 2) if moving_s > 0 else 0.0,
+        "moving_s": round(moving_s, 1),
+        "rest_s": round(rest_s, 1),
+        "work_rest_ratio": round(moving_s / rest_s, 2) if rest_s > 0 else None,
+        "lateral_m": round(lateral, 2),
+        "forward_back_m": round(fwd, 2),
+        "lateral_pct": round(lateral / (lateral + fwd) * 100.0, 1) if lateral + fwd > 0 else 0.0,
+        "sprint_count": len(sprints),
+        "sprint_total_s": round(sum(d for d, _ in sprints), 2),
+        "longest_sprint_s": round(max((d for d, _ in sprints), default=0.0), 2),
+        "stamina_windows": windows,
+        "fatigue_slope_kmh_per_min": slope,
+        "heatmap": {
+            "cell_m": 1.0,
+            "x_edges_m": [round(v, 2) for v in HEATMAP_X_EDGES_M.tolist()],
+            "y_edges_m": [round(v, 2) for v in HEATMAP_Y_EDGES_M.tolist()],
+            "pct": np.round(hist_pct, 2).tolist(),  # pct[x_bin][y_bin], sums to 100
+        },
+    }

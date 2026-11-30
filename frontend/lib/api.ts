@@ -313,10 +313,39 @@ export interface AnalysisReport {
     bounces?: AnalysisBounce[];
   };
   fault_events?: AnalysisFault[];
+  /** Keyed by tracker label, e.g. "P1 (NEAR)". */
+  players?: Record<string, PlayerMovement>;
+  strokes?: {
+    enabled: boolean;
+    experimental?: boolean;
+    count: number;
+    by_player: Record<string, StrokeMix>;
+  };
   foot_faults?: unknown[];
   service_faults?: unknown[];
   /** Frame range actually analysed (absolute frames of the recording). */
   segment?: { start_frame: number; end_frame: number; start_s: number; end_s: number };
+}
+
+export interface PlayerMovement {
+  player_id: number;
+  court_half: 'near' | 'far';
+  distance_m: number;
+  max_speed_kmh: number;
+  avg_moving_speed_kmh?: number;
+  sprint_count?: number;
+  work_rest_ratio?: number | null;
+  lateral_pct?: number;
+  fatigue_slope_kmh_per_min?: number | null;
+}
+
+export interface StrokeMix {
+  forehand: number;
+  backhand: number;
+  overhead: number;
+  two_handed_backhand: number;
+  run_around_forehand: number;
+  forehand_pct: number;
 }
 
 export interface AnalysisBounce {
@@ -567,6 +596,9 @@ export interface DatasetExport {
   created_by: string | null;
   clips: ClipRef[];
   options: DatasetOptions;
+  /** First export of this family (null for the first one); re-exports count up from version 1. */
+  parent: string | null;
+  version: number;
   status: 'queued' | 'running' | 'done' | 'failed';
   progress: string;
   error: string;
@@ -600,6 +632,159 @@ export async function deleteDatasetExport(id: string) {
 
 export function datasetDownloadUrl(id: string) {
   return `${API_URL}/api/dev/datasets/${id}/download/`;
+}
+
+// ------------------------------------------------------------------ post-analysis (re-run with new settings)
+export interface ExportRun {
+  run_id: string;
+  label: string;
+  game_id?: string | null;
+  end?: string | null;
+  segment_id?: string | null;
+  has_tracks: boolean;
+  has_keypoints: boolean;
+}
+
+export interface SettingSpec {
+  default: number;
+  min: number;
+  max: number;
+}
+
+export interface AnalysisSettingsSchema {
+  movement: Record<string, SettingSpec>;
+  strokes: Record<string, SettingSpec>;
+  handedness: { players: string[]; values: Array<'right' | 'left'> };
+}
+
+export interface AnalysisSettings {
+  movement: Record<string, number>;
+  strokes: Record<string, number>;
+  handedness: Record<string, 'right' | 'left'>;
+}
+
+export interface ComparisonRow {
+  player: string;
+  group: 'movement' | 'strokes' | 'total';
+  metric: string;
+  default: number | null;
+  new: number | null;
+  delta: number | null;
+  delta_pct: number | null;
+}
+
+export interface ReanalysisRun extends ExportRun {
+  error?: string;
+  comparison?: ComparisonRow[];
+}
+
+export interface DatasetAnalysisCounts {
+  runs: number;
+  failed: number;
+  with_tracks: number;
+  with_keypoints: number;
+}
+
+export interface DatasetAnalysis {
+  id: string;
+  export: string;
+  export_name: string;
+  name: string;
+  created_by: string | null;
+  run_ids: string[];
+  settings: AnalysisSettings;
+  status: 'queued' | 'running' | 'done' | 'failed';
+  progress: string;
+  error: string;
+  created_at: string;
+  finished_at: string | null;
+  counts?: DatasetAnalysisCounts | null;
+  result?: {
+    changed: Partial<AnalysisSettings>;
+    runs: ReanalysisRun[];
+    totals: ComparisonRow[];
+    counts: DatasetAnalysisCounts;
+  } | null;
+}
+
+export async function getExportRuns(exportId: string) {
+  return request<ExportRun[]>(`/api/dev/datasets/${exportId}/runs/`);
+}
+
+export async function getAnalysisSettingsSchema() {
+  return request<AnalysisSettingsSchema>('/api/dev/dataset-analyses/defaults/');
+}
+
+export async function getDatasetAnalyses(exportId: string) {
+  return request<DatasetAnalysis[]>(`/api/dev/dataset-analyses/?export=${encodeURIComponent(exportId)}`);
+}
+
+export async function getDatasetAnalysis(id: string) {
+  return request<DatasetAnalysis>(`/api/dev/dataset-analyses/${id}/`);
+}
+
+export async function createDatasetAnalysis(exportId: string, runIds: string[], settings: AnalysisSettings, name?: string) {
+  return request<DatasetAnalysis>('/api/dev/dataset-analyses/', {
+    method: 'POST',
+    body: JSON.stringify({ export_id: exportId, run_ids: runIds, settings, name }),
+  });
+}
+
+export async function deleteDatasetAnalysis(id: string) {
+  return request<void>(`/api/dev/dataset-analyses/${id}/`, { method: 'DELETE' });
+}
+
+export function datasetAnalysisDownloadUrl(id: string) {
+  return `${API_URL}/api/dev/dataset-analyses/${id}/download/`;
+}
+
+// ------------------------------------------------------------------ export checklist
+export type StepState = 'done' | 'partial' | 'running' | 'missing';
+export type ChecklistStepName = 'analysed' | 'calibrated' | 'boxes' | 'strokes';
+
+export interface ChecklistStep {
+  state: StepState;
+  detail: string;
+  job_id?: string | null;
+  camera_id?: string | null;
+  done_frames?: number;
+  frames?: number;
+  count?: number;
+}
+
+export interface ChecklistClip {
+  ref: ClipRef;
+  end_label: string;
+  clip_id: string | null;
+  label: string;
+  available: boolean;
+  game_id?: string;
+  steps: Record<ChecklistStepName, ChecklistStep>;
+  exported: {
+    analysis: boolean;
+    pose: boolean;
+    labels: boolean;
+    gt_done_frames: number;
+    gt_strokes: number;
+    gt_strokes_done: boolean;
+  } | null;
+  stale: ChecklistStepName[];
+}
+
+export interface ExportChecklist {
+  export: { id: string; name: string; version: number; status: string; parent_id: string | null; finished_at: string | null };
+  versions: { id: string; name: string; version: number; status: string; created_at: string; finished_at: string | null }[];
+  clips: ChecklistClip[];
+  counts: Record<ChecklistStepName, Record<StepState, number>>;
+  needs_reexport: boolean;
+}
+
+export async function getExportChecklist(exportId: string) {
+  return request<ExportChecklist>(`/api/dev/datasets/${exportId}/checklist/`);
+}
+
+export async function reexportDataset(exportId: string) {
+  return request<DatasetExport & { dropped_clips: number }>(`/api/dev/datasets/${exportId}/reexport/`, { method: 'POST' });
 }
 
 /** Analyse the selected clips: one background run per game. */
@@ -788,6 +973,7 @@ export interface AnnotationJob extends AnnotationJobSummary {
   labels: Record<string, AnnotationFrameLabel>;
   calibration: AnnotationCalibration;
   probes: AnnotationProbe[];
+  strokes: AnnotationStrokes;
   court: {
     points: Record<string, [number, number]>;
     lines: [string, [number, number], [number, number]][];
@@ -803,7 +989,31 @@ export async function getAnnotationJob(id: string) {
 }
 
 /** One job per clip, from a dataset export or from picked clips. */
-export async function createAnnotationJobs(source: { export_id: string } | { clips: ClipRef[] }, options: AnnotationOptions) {
+export type StrokeType = 'forehand' | 'backhand' | 'overhead';
+
+export interface StrokeLabel {
+  frame: number;
+  player: 1 | 2;
+  type: StrokeType;
+}
+
+export interface AnnotationStrokes {
+  items?: StrokeLabel[];
+  done?: boolean;
+  by?: string;
+}
+
+export async function saveAnnotationStrokes(id: string, items: StrokeLabel[], done: boolean) {
+  return request<AnnotationStrokes>(`/api/dev/annotations/${id}/strokes/`, {
+    method: 'PUT',
+    body: JSON.stringify({ items, done }),
+  });
+}
+
+export async function createAnnotationJobs(
+  source: { export_id: string; clips?: ClipRef[] } | { clips: ClipRef[] },
+  options: AnnotationOptions,
+) {
   return request<AnnotationJobSummary[]>('/api/dev/annotations/', {
     method: 'POST',
     body: JSON.stringify({ ...source, options }),

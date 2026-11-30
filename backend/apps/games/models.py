@@ -164,6 +164,9 @@ class DatasetExport(models.Model):
     )
     clips = models.JSONField(default=list)
     options = models.JSONField(default=dict)
+    # Re-exports: every version points at the first export of its family (parent=None, version=1).
+    parent = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='versions')
+    version = models.PositiveIntegerField(default=1)
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='queued')
     progress = models.CharField(max_length=200, blank=True)
     error = models.TextField(blank=True)
@@ -178,6 +181,40 @@ class DatasetExport(models.Model):
 
     def __str__(self):
         return self.name or f'Export {self.id}'
+
+
+class DatasetAnalysis(models.Model):
+    """A saved selection of runs from one export, re-analysed with chosen settings.
+
+    ``run_ids`` are run ids inside the export ZIP (clip ids). ``settings`` is the full,
+    validated settings (``src.reanalysis.clean_settings``). ``result`` holds the comparison
+    against default settings, without per-stroke lists; the full result is a JSON file next
+    to the export (see apps.games.dataset_analysis).
+    """
+
+    STATUS_CHOICES = DatasetExport.STATUS_CHOICES
+
+    id = models.CharField(max_length=32, primary_key=True, default=generate_id)
+    export = models.ForeignKey(DatasetExport, on_delete=models.CASCADE, related_name='analyses')
+    name = models.CharField(max_length=120, blank=True)
+    created_by = models.ForeignKey(
+        'users.User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    run_ids = models.JSONField(default=list)
+    settings = models.JSONField(default=dict)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='queued')
+    progress = models.CharField(max_length=200, blank=True)
+    error = models.TextField(blank=True)
+    result = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'dataset_analyses'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return self.name or f'Analysis {self.id}'
 
 
 class AnnotationJob(models.Model):
@@ -221,6 +258,8 @@ class AnnotationJob(models.Model):
     labels = models.JSONField(default=dict)
     calibration = models.JSONField(default=dict)  # src.annotation.fit_calibration output
     probes = models.JSONField(default=list)       # [{frame, u, v, x_m, y_m}]
+    # Swing labels for stroke evaluation: {items: [{frame, player, type}], done: bool, by: name}
+    strokes = models.JSONField(default=dict)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

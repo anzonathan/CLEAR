@@ -148,14 +148,103 @@ def create_from_clips(user, raw_selection, raw_options, export=None):
     return jobs
 
 
-def create_from_export(user, export_id, raw_options):
+def create_from_export(user, export_id, raw_options, clips=None):
+    """Jobs for an export's clips; ``clips`` limits it to some of them (e.g. the unlabelled ones)."""
     export = DatasetExport.objects.filter(id=export_id).first()
     if export is None:
         raise GameError('Export not found.', status=404)
-    clips = [c for c in export.clips if Game.objects.filter(id=c['game_id']).exists()]
-    if not clips:
+    wanted = export.clips
+    if clips is not None:
+        keys = {(c['game_id'], c['end'], c['segment_id']) for c in datasets.clean_selection(clips)}
+        wanted = [c for c in export.clips if (c['game_id'], c['end'], c['segment_id']) in keys]
+        if len(wanted) != len(keys):
+            raise GameError('Some of those clips are not in this export.')
+    wanted = [c for c in wanted if Game.objects.filter(id=c['game_id']).exists()]
+    if not wanted:
         raise GameError('None of the clips in this export still exist.')
-    return create_from_clips(user, clips, raw_options, export=export)
+    return create_from_clips(user, wanted, raw_options, export=export)
+
+
+def jobs_for_clip(sel, jobs=None):
+    """Annotation jobs made from this clip ({game_id, end, segment_id}), best first.
+
+    Best = most frames done, then most stroke labels, then newest.
+    """
+    if jobs is None:
+        jobs = AnnotationJob.objects.filter(status='ready')
+    out = [
+        j for j in jobs
+        if (j.source or {}).get('kind') == 'clip'
+        and j.source.get('game_id') == sel['game_id']
+        and j.source.get('end') == sel['end']
+        and (j.source.get('segment_id') or None) == (sel.get('segment_id') or None)
+    ]
+
+    def score(j):
+        done = sum(1 for v in (j.labels or {}).values() if v.get('done'))
+        st = j.strokes or {}
+        return (done, bool(st.get('done')), len(st.get('items') or []), j.created_at)
+
+    return sorted(out, key=score, reverse=True)
+
+
+STROKE_TYPES = ('forehand', 'backhand', 'overhead')
+
+
+def save_strokes(job, body, user):
+    """Replace the job's swing labels: ``{items: [{frame, player, type}], done: bool}``."""
+    body = body if isinstance(body, dict) else {}
+    raw = body.get('items')
+    if not isinstance(raw, list) or len(raw) > 5000:
+        raise GameError('Send items as a list (at most 5000).')
+    lo, hi = job.start_frame, job.end_frame if job.end_frame is not None else 10**9
+    items, seen = [], set()
+    for i, it in enumerate(raw):
+        try:
+            frame, player, kind = int(it['frame']), int(it['player']), str(it['type'])
+        except (KeyError, TypeError, ValueError):
+            raise GameError(f'Stroke {i + 1} needs frame, player and type.') from None
+        if player not in (1, 2) or kind not in STROKE_TYPES:
+            raise GameError(f'Stroke {i + 1}: player must be 1 or 2 and type one of {", ".join(STROKE_TYPES)}.')
+        if not lo <= frame <= hi:
+            raise GameError(f'Stroke {i + 1}: frame {frame} is outside this clip ({lo}-{hi}).')
+        if (frame, player) not in seen:
+            seen.add((frame, player))
+            items.append({'frame': frame, 'player': player, 'type': kind})
+    items.sort(key=lambda x: (x['frame'], x['player']))
+    job.strokes = {'items': items, 'done': bool(body.get('done')), 'by': user.name or user.email}
+    job.save(update_fields=['strokes', 'updated_at'])
+    return job.strokes
+
+
+def label_files(job):
+    """Ground-truth files for one job, as {file name: text}. Used by job ZIPs and dataset exports.
+
+    strokes.json uses the format scripts/eval_strokes.py reads.
+    """
+    from src.annotation import mot_rows
+
+    boxes = {k: v.get('boxes', []) for k, v in (job.labels or {}).items()}
+    done = sorted(int(k) for k, v in (job.labels or {}).items() if v.get('done'))
+    rows = mot_rows(boxes, done)
+    st = job.strokes or {}
+    manifest = {
+        'job_id': job.id, 'name': job.name, 'source': job.source, 'video_file': Path(job.video_path).name,
+        'fps': job.fps, 'width': job.width, 'height': job.height,
+        'start_frame': job.start_frame, 'end_frame': job.end_frame, 'step': job.step,
+        'frames': job.frames, 'done_frames': done,
+        'strokes_done': bool(st.get('done')), 'stroke_count': len(st.get('items') or []),
+        'mot_frame_numbering': 'source frame index + 1',
+        'exported_at': timezone.now().isoformat(),
+    }
+    return {
+        'manifest.json': json.dumps(manifest, indent=1),
+        'gt.txt': '\n'.join(rows) + ('\n' if rows else ''),
+        'labels.json': json.dumps(job.labels, indent=1),
+        'calibration.json': json.dumps(job.calibration, indent=1),
+        'probes.json': json.dumps(job.probes, indent=1),
+        'strokes.json': json.dumps({'fps': job.fps, 'done': bool(st.get('done')), 'strokes': st.get('items') or []}, indent=1),
+    }
 
 
 # ------------------------------------------------------------------ chunked upload
@@ -440,28 +529,12 @@ def save_probes(job, raw):
 # ------------------------------------------------------------------ export
 def build_zip(job, with_frames=False):
     """Write the job's ground truth (and optionally its frames) to a temp ZIP; caller deletes it."""
-    from src.annotation import mot_rows
-
-    boxes = {k: v.get('boxes', []) for k, v in (job.labels or {}).items()}
-    done = [int(k) for k, v in (job.labels or {}).items() if v.get('done')]
-    manifest = {
-        'job_id': job.id, 'name': job.name, 'source': job.source, 'video_file': Path(job.video_path).name,
-        'fps': job.fps, 'width': job.width, 'height': job.height,
-        'start_frame': job.start_frame, 'end_frame': job.end_frame, 'step': job.step,
-        'frames': job.frames, 'done_frames': sorted(done),
-        'mot_frame_numbering': 'source frame index + 1',
-        'exported_at': timezone.now().isoformat(),
-    }
-    rows = mot_rows(boxes, done)
     fd, tmp = tempfile.mkstemp(suffix='.zip', dir=str(root_dir()))
     os.close(fd)
     with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as z:
-        z.writestr('manifest.json', json.dumps(manifest, indent=1))
-        z.writestr('gt.txt', '\n'.join(rows) + ('\n' if rows else ''))
-        z.writestr('labels.json', json.dumps(job.labels, indent=1))
+        for name, text in label_files(job).items():
+            z.writestr(name, text)
         z.writestr('prelabels.json', json.dumps(job.prelabels))
-        z.writestr('calibration.json', json.dumps(job.calibration, indent=1))
-        z.writestr('probes.json', json.dumps(job.probes, indent=1))
         if with_frames:
             for f in job.frames:
                 p = frame_path(job, f)

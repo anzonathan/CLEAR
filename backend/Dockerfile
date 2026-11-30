@@ -28,6 +28,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy project
 COPY . .
 
+# Bake the pose model into the image (stroke analysis), so production never downloads it at run time
+RUN mkdir -p /app/models && cd /app/models \
+    && python -c "import os, shutil; from ultralytics import YOLO; m = YOLO('yolov8n-pose.pt'); src = getattr(m, 'ckpt_path', None) or 'yolov8n-pose.pt'; os.path.abspath(src) != os.path.abspath('yolov8n-pose.pt') and shutil.copy(src, 'yolov8n-pose.pt')" \
+    && test -f /app/models/yolov8n-pose.pt
+
 # Collect static files
 RUN python manage.py collectstatic --noinput || true
 

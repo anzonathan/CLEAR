@@ -741,3 +741,176 @@ class AnnotationJobTests(TestCase):
     def test_bad_upload_type(self):
         resp = self.client.post('/api/dev/annotations/uploads/', {'file_name': 'x.exe', 'size': 10}, format='json')
         self.assertEqual(resp.status_code, 400)
+
+
+class DatasetAnalysisApiTests(TestCase):
+    """Post-analysis: re-run movement and stroke analysis on an export with new settings."""
+
+    def setUp(self):
+        DevGameApiTests.setUp(self)
+        p = mock.patch(
+            'apps.games.dataset_analysis.threading.Thread',
+            new=lambda target, args, daemon: SimpleNamespace(start=lambda: target(*args)),
+        )
+        p.start()
+        self.addCleanup(p.stop)
+        self.export = self._export_with_run()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _export_with_run(self):
+        import json
+
+        from src.analysis_export import add_run
+
+        from .models import DatasetExport
+
+        run = Path(self.tmp.name) / 'run'
+        run.mkdir()
+        (run / 'summary.json').write_text(json.dumps({'fps': 30.0}))
+        rows = ['frame_idx,t_s,p1_x_m,p1_y_m,p2_x_m,p2_y_m']
+        for i in range(90):  # P1 runs at 3 m/s (10.8 km/h) along the baseline
+            rows.append(f'{i},{i / 30:.4f},{1 + 0.1 * i:.4f},23.0,,')
+        (run / 'tracks.csv').write_text('\n'.join(rows) + '\n')
+        export = DatasetExport.objects.create(name='E1', clips=[], status='done')
+        out = self.data_dir / 'exports' / f'{export.id}.zip'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(out, 'w') as zf:
+            add_run(zf, run, 'clips/c1/analysis', {'label': 'Clip 1'})
+        return export
+
+    def test_players_cannot_use_post_analysis(self):
+        c = APIClient()
+        c.force_authenticate(self.game.created_by)
+        self.assertEqual(c.get('/api/dev/dataset-analyses/').status_code, 403)
+
+    def test_runs_and_reanalysis_with_new_settings(self):
+        runs = self.client.get(f'/api/dev/datasets/{self.export.id}/runs/').json()
+        self.assertEqual([r['run_id'] for r in runs], ['c1'])
+        self.assertTrue(runs[0]['has_tracks'])
+        self.assertFalse(runs[0]['has_keypoints'])
+
+        resp = self.client.post('/api/dev/dataset-analyses/', {
+            'export_id': self.export.id, 'run_ids': ['c1'], 'name': 'Sprint 10',
+            'settings': {'movement': {'sprint_kmh': 10}},
+        }, format='json')
+        self.assertEqual(resp.status_code, 202, resp.content)
+        aid = resp.json()['id']
+        body = self.client.get(f'/api/dev/dataset-analyses/{aid}/').json()
+        self.assertEqual(body['status'], 'done', body)
+        rows = {r['metric']: r for r in body['result']['runs'][0]['comparison'] if r['player'] == '1'}
+        self.assertEqual(rows['sprint_count']['default'], 0)
+        self.assertEqual(rows['sprint_count']['new'], 1)
+        self.assertEqual(body['result']['changed'], {'movement': {'sprint_kmh': 10.0}})
+
+        listed = self.client.get(f'/api/dev/dataset-analyses/?export={self.export.id}').json()
+        self.assertEqual([a['id'] for a in listed], [aid])
+        self.assertNotIn('result', listed[0])
+        self.assertEqual(self.client.get(f'/api/dev/dataset-analyses/{aid}/download/').status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/dev/dataset-analyses/{aid}/').status_code, 204)
+
+    def test_rejects_bad_input(self):
+        url = '/api/dev/dataset-analyses/'
+        self.assertEqual(self.client.post(url, {'export_id': 'nope'}, format='json').status_code, 404)
+        r = self.client.post(url, {'export_id': self.export.id, 'settings': {'movement': {'sprint_kmh': 999}}}, format='json')
+        self.assertEqual(r.status_code, 400)
+        r = self.client.post(url, {'export_id': self.export.id, 'run_ids': ['missing']}, format='json')
+        self.assertEqual(r.status_code, 400)
+
+
+class ExportChecklistTests(TestCase):
+    """Export pipeline: per-clip checklist, stroke labels, labels in the ZIP, re-export as a new version."""
+
+    def setUp(self):
+        DatasetExportApiTests.setUp(self)
+        self.gid = self.game.id[:8]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _export(self, name='Batch 1'):
+        with mock.patch('src.detect.detector.HybridTennisDetector') as det:
+            det.return_value.detect.return_value = SimpleNamespace(balls=[], players=[], rackets=[])
+            resp = self.client.post('/api/dev/datasets/', {
+                'clips': [{'game_id': self.game.id, 'end': 'end_a', 'segment_id': 'r1'}],
+                'options': {'frames_fps': 0, 'raw': False, 'overlay': False}, 'name': name,
+            }, format='json')
+        self.assertEqual(resp.status_code, 202, resp.content)
+        return resp.json()['id']
+
+    def _job(self, done_frames=0, frames=4):
+        from .models import AnnotationJob
+
+        fr = list(range(15, 15 + 2 * frames, 2))
+        labels = {str(f): {'boxes': [{'id': 1, 'bbox': [10, 10, 40, 90]}], 'done': True} for f in fr[:done_frames]}
+        return AnnotationJob.objects.create(
+            name='r1', source={'kind': 'clip', 'game_id': self.game.id, 'end': 'end_a', 'segment_id': 'r1'},
+            video_path='/x.mp4', start_frame=15, end_frame=30, status='ready', fps=30.0, frames=fr, labels=labels,
+        )
+
+    def test_checklist_reports_missing_steps(self):
+        eid = self._export()
+        body = self.client.get(f'/api/dev/datasets/{eid}/checklist/').json()
+        clip = body['clips'][0]
+        self.assertEqual(clip['clip_id'], f'{self.gid}_end_a_r1')
+        self.assertEqual(clip['steps']['analysed']['state'], 'missing')
+        self.assertEqual(clip['steps']['boxes']['state'], 'missing')
+        self.assertEqual(clip['steps']['strokes']['state'], 'missing')
+        self.assertEqual(body['counts']['boxes']['missing'], 1)
+        self.assertFalse(body['needs_reexport'])
+
+    def test_labels_strokes_then_reexport_as_v2(self):
+        eid = self._export()
+        job = self._job(done_frames=2)
+        bad = self.client.put(f'/api/dev/annotations/{job.id}/strokes/',
+                              {'items': [{'frame': 999, 'player': 1, 'type': 'forehand'}]}, format='json')
+        self.assertEqual(bad.status_code, 400)
+        ok = self.client.put(f'/api/dev/annotations/{job.id}/strokes/', {
+            'items': [{'frame': 20, 'player': 1, 'type': 'backhand'}, {'frame': 17, 'player': 2, 'type': 'forehand'}],
+            'done': True,
+        }, format='json')
+        self.assertEqual(ok.status_code, 200, ok.content)
+        self.assertEqual([i['frame'] for i in ok.json()['items']], [17, 20])
+
+        body = self.client.get(f'/api/dev/datasets/{eid}/checklist/').json()
+        clip = body['clips'][0]
+        self.assertEqual(clip['steps']['boxes']['state'], 'partial')
+        self.assertEqual(clip['steps']['strokes']['state'], 'done')
+        self.assertEqual(clip['stale'], ['boxes', 'strokes'])
+        self.assertTrue(body['needs_reexport'])
+
+        resp = self.client.post(f'/api/dev/datasets/{eid}/reexport/')
+        self.assertEqual(resp.status_code, 202, resp.content)
+        v2 = resp.json()
+        self.assertEqual((v2['version'], v2['parent'], v2['name']), (2, eid, 'Batch 1 v2'))
+
+        resp = self.client.get(f'/api/dev/datasets/{v2["id"]}/download/')
+        z = zipfile.ZipFile(io.BytesIO(b''.join(resp.streaming_content)))
+        import json
+
+        pre = f'clips/{self.gid}_end_a_r1'
+        self.assertEqual(json.loads(z.read(f'{pre}/labels/strokes.json'))['strokes'][0]['type'], 'forehand')
+        self.assertEqual(len(z.read(f'{pre}/labels/gt.txt').decode().strip().splitlines()), 2)
+        self.assertEqual(json.loads(z.read(f'{pre}/meta.json'))['gt_strokes'], 2)
+
+        body = self.client.get(f'/api/dev/datasets/{v2["id"]}/checklist/').json()
+        self.assertEqual(body['clips'][0]['stale'], [])
+        self.assertEqual([v['version'] for v in body['versions']], [1, 2])
+        self.assertFalse(body['needs_reexport'])
+
+        v3 = self.client.post(f'/api/dev/datasets/{v2["id"]}/reexport/').json()
+        self.assertEqual((v3['version'], v3['parent']), (3, eid))
+
+    def test_annotate_only_some_export_clips(self):
+        eid = self._export()
+        with mock.patch('apps.games.annotations._start'):
+            resp = self.client.post('/api/dev/annotations/', {
+                'export_id': eid, 'clips': [{'game_id': self.game.id, 'end': 'end_a', 'segment_id': 'r1'}],
+            }, format='json')
+            self.assertEqual(resp.status_code, 202, resp.content)
+            self.assertEqual(len(resp.json()), 1)
+            resp = self.client.post('/api/dev/annotations/', {
+                'export_id': eid, 'clips': [{'game_id': self.game.id, 'end': 'end_b', 'segment_id': None}],
+            }, format='json')
+            self.assertEqual(resp.status_code, 400)

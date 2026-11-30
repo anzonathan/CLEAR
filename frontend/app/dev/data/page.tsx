@@ -383,6 +383,7 @@ export default function DataPrepPage() {
                     <li key={e.id}>
                       <div className="dp-export-top">
                         <b>{e.name}</b>
+                        {e.version > 1 && <span className="status-chip analysis-none">v{e.version}</span>}
                         <span
                           className={`status-chip ${
                             e.status === 'done' ? 'analysis-done' : e.status === 'failed' ? 'analysis-failed' : 'analysis-running'
@@ -414,6 +415,14 @@ export default function DataPrepPage() {
                         <Link className="btn btn-ghost dp-small" href={`/dev/annotate?export=${e.id}`}>
                           Annotate
                         </Link>
+                        <Link className="btn btn-ghost dp-small" href={`/dev/data/checklist?export=${e.id}`}>
+                          Checklist
+                        </Link>
+                        {e.status === 'done' && (
+                          <Link className="btn btn-ghost dp-small" href={`/dev/data/analysis?export=${e.id}`}>
+                            Post-analysis
+                          </Link>
+                        )}
                         {(e.status === 'done' || e.status === 'failed') && (
                           <button type="button" className="btn btn-ghost danger dp-small" onClick={() => handleDelete(e)}>
                             Delete

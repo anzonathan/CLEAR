@@ -4,7 +4,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from . import services
-from .models import AnnotationJob, DatasetExport, Game
+from .models import AnnotationJob, DatasetAnalysis, DatasetExport, Game
 
 
 def _user_brief(user):
@@ -186,12 +186,42 @@ class DatasetExportSerializer(serializers.ModelSerializer):
     class Meta:
         model = DatasetExport
         fields = [
-            'id', 'name', 'created_by', 'clips', 'options', 'status', 'progress', 'error',
+            'id', 'name', 'created_by', 'clips', 'options', 'parent', 'version', 'status', 'progress', 'error',
             'result', 'created_at', 'finished_at',
         ]
 
     def get_created_by(self, obj):
         return obj.created_by.name if obj.created_by else None
+
+
+class DatasetAnalysisSerializer(serializers.ModelSerializer):
+    created_by = serializers.SerializerMethodField()
+    export_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DatasetAnalysis
+        fields = [
+            'id', 'export', 'export_name', 'name', 'created_by', 'run_ids', 'settings', 'status',
+            'progress', 'error', 'result', 'created_at', 'finished_at',
+        ]
+
+    def get_created_by(self, obj):
+        return obj.created_by.name if obj.created_by else None
+
+    def get_export_name(self, obj):
+        return str(obj.export)
+
+
+class DatasetAnalysisListSerializer(DatasetAnalysisSerializer):
+    """List rows: no result body, just the counts."""
+
+    counts = serializers.SerializerMethodField()
+
+    class Meta(DatasetAnalysisSerializer.Meta):
+        fields = [f for f in DatasetAnalysisSerializer.Meta.fields if f != 'result'] + ['counts']
+
+    def get_counts(self, obj):
+        return (obj.result or {}).get('counts')
 
 
 class AnnotationJobListSerializer(serializers.ModelSerializer):
@@ -241,7 +271,7 @@ class AnnotationJobSerializer(AnnotationJobListSerializer):
 
     class Meta(AnnotationJobListSerializer.Meta):
         fields = AnnotationJobListSerializer.Meta.fields + [
-            'frames', 'prelabels', 'labels', 'calibration', 'probes', 'court',
+            'frames', 'prelabels', 'labels', 'calibration', 'probes', 'strokes', 'court',
         ]
 
     def get_court(self, obj):

@@ -21,3 +21,6 @@ models/*.pt
 # Annotator: extracted frames and downloaded YOLO weights
 data/annotations/*/frames/
 /yolov8*.pt
+
+# Saved post-analysis datasets (local paths)
+notebooks/datasets/

@@ -142,6 +142,7 @@ def _clip_spec(game, sel, manager):
         'meta': meta,
     }
     full_overlay = full_dir / ANALYSIS_OVERLAY if full_done and full_dir else None
+    spec['labels'], spec['label_summary'] = _labels_for(sel)
 
     if sid is None:
         spec.update(clip_id=f'{game.id[:8]}_{end}_full', label=f'{game} · {END_LABEL[end]} full',
@@ -166,6 +167,24 @@ def _clip_spec(game, sel, manager):
     elif full_overlay is not None:
         spec['analysis_overlay_path'] = full_overlay  # overlay only; the analysis covers more
     return spec
+
+
+def _labels_for(sel, jobs=None):
+    """Ground truth of the best annotation job for this clip, or (None, None)."""
+    from . import annotations
+
+    found = annotations.jobs_for_clip(sel, jobs)
+    if not found:
+        return None, None
+    job = found[0]
+    st = job.strokes or {}
+    summary = {
+        'gt_job_id': job.id,
+        'gt_done_frames': sum(1 for v in (job.labels or {}).values() if v.get('done')),
+        'gt_strokes': len(st.get('items') or []),
+        'gt_strokes_done': bool(st.get('done')),
+    }
+    return annotations.label_files(job), summary
 
 
 def create_export(user, raw_selection, options, name=''):
@@ -246,6 +265,7 @@ def delete_export(export):
     try:
         export_path(export).unlink(missing_ok=True)
         shutil.rmtree(exports_dir() / f'{export.id}_work', ignore_errors=True)
+        shutil.rmtree(exports_dir() / f'{export.id}_analyses', ignore_errors=True)
     except GameError:
         pass  # camera service down: drop the record anyway
     export.delete()

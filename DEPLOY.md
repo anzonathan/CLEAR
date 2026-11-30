@@ -90,6 +90,8 @@ Set these in Coolify, or in `.env` for plain Docker Compose.
 | `CLEAR_YOLO_IMGSZ` | `640` | Overridden by **Detector input** in `/dev/streaming` from the next game start |
 | `CLEAR_FIELD_TARGET_FPS` | `15` | Frame rate the recorder writes MP4s at |
 | `CLEAR_COURT_SEG_WEIGHTS` | empty | Optional court-segmentation weights for calibration |
+| `CLEAR_STROKES` | `1` | Pose-based stroke analysis (forehand / backhand / overhead) during offline analysis. `0` turns it off; analysis is about 1.5–2× slower with it on |
+| `CLEAR_POSE_WEIGHTS` | `/app/models/yolov8n-pose.pt` | Pose model. Baked into the backend image at build time, so the build needs internet access |
 
 Do **not** set `NEXT_PUBLIC_WS_URL`. WebSockets use the page's own host, and the proxy routes `/ws/` to the backend.
 

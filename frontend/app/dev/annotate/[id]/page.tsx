@@ -11,15 +11,20 @@ import {
   saveAnnotationCalibration,
   saveAnnotationLabels,
   saveAnnotationProbes,
+  saveAnnotationStrokes,
   AnnotationBox,
   AnnotationCalibration,
   AnnotationFrameLabel,
   AnnotationJob,
   AnnotationProbe,
   Bbox,
+  StrokeLabel,
+  StrokeType,
 } from '@/lib/api';
 
-type Mode = 'players' | 'calib' | 'probe';
+type Mode = 'players' | 'calib' | 'probe' | 'strokes';
+const STROKE_KEYS: Record<string, StrokeType> = { f: 'forehand', b: 'backhand', o: 'overhead' };
+const STROKE_SHORT: Record<StrokeType, string> = { forehand: 'FH', backhand: 'BH', overhead: 'OH' };
 type Role = 'fit' | 'check';
 type Pt = { u: number; v: number };
 type Box = AnnotationBox & { src?: 'sugg' | 'drawn' | 'carry' | 'copy' };
@@ -68,6 +73,10 @@ export default function AnnotatorPage() {
   const selected = useRef<number | null>(null);
   const calib = useRef<AnnotationCalibration>({});
   const probes = useRef<AnnotationProbe[]>([]);
+  const strokes = useRef<StrokeLabel[]>([]);
+  const [strokesDone, setStrokesDone] = useState(false);
+  const [strokePlayer, setStrokePlayer] = useState<1 | 2>(1);
+  const strokeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // ---------------------------------------------------------------- load
   useEffect(() => {
@@ -76,6 +85,9 @@ export default function AnnotatorPage() {
         labels.current = Object.fromEntries(Object.entries(j.labels || {}).map(([k, v]) => [k, { ...v, boxes: v.boxes.map((b) => ({ ...b })) }]));
         calib.current = j.calibration || {};
         probes.current = j.probes || [];
+        strokes.current = [...(j.strokes?.items ?? [])];
+        setStrokesDone(!!j.strokes?.done);
+        if (new URLSearchParams(window.location.search).get('mode') === 'strokes') setMode('strokes');
         const first = j.frames.findIndex((f) => !labels.current[String(f)]?.done);
         setCur(first < 0 ? 0 : first);
         setJob(j);
@@ -294,6 +306,44 @@ export default function AnnotatorPage() {
         }
     }
 
+    if (mode === 'strokes') {
+      // Player boxes (labelled, else suggestions) so P1 / P2 are easy to tell apart.
+      ctx.save();
+      ctx.lineWidth = 2 * s;
+      const own = boxesAt();
+      for (const b of own) {
+        if (b.id !== 1 && b.id !== 2) continue;
+        ctx.strokeStyle = COLORS[b.id];
+        ctx.globalAlpha = b.id === strokePlayer ? 1 : 0.45;
+        const [x1, y1, x2, y2] = b.bbox;
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        const lab = strokeAt(cur, b.id);
+        ctx.fillStyle = COLORS[b.id];
+        ctx.fillText(`P${b.id}${lab ? ` · ${STROKE_SHORT[lab.type]}` : ''}`, x1, y1 - 4 * s);
+      }
+      if (!own.length && showSugg) {
+        ctx.setLineDash([6 * s, 4 * s]);
+        ctx.strokeStyle = 'rgba(255,253,247,.75)';
+        for (const sg of sugg()) {
+          const [x1, y1, x2, y2] = sg.bbox;
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        }
+      }
+      const here = [1, 2].map((pl) => strokeAt(cur, pl)).filter(Boolean) as StrokeLabel[];
+      if (here.length) {
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+        ctx.font = `600 ${22 * s}px DM Sans, system-ui, sans-serif`;
+        ctx.fillStyle = 'rgba(0,0,0,.55)';
+        const text = here.map((x) => `P${x.player} ${x.type}`).join('   ');
+        const w = ctx.measureText(text).width;
+        ctx.fillRect(12 * s, 12 * s, w + 20 * s, 34 * s);
+        ctx.fillStyle = '#fffdf7';
+        ctx.fillText(text, 22 * s, 37 * s);
+      }
+      ctx.restore();
+    }
+
     if (mode === 'probe') {
       ctx.fillStyle = '#6cc070';
       for (const p of probes.current.filter((p) => p.frame === frames[cur])) {
@@ -305,7 +355,7 @@ export default function AnnotatorPage() {
     }
     drawLoupe();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job, cur, mode, showSugg, activeId, selAnchor]);
+  }, [job, cur, mode, showSugg, activeId, selAnchor, strokePlayer]);
 
   const drawLoupe = () => {
     const l = loupeRef.current;
@@ -349,6 +399,43 @@ export default function AnnotatorPage() {
     }
     rerender();
     draw();
+  };
+
+  const saveStrokes = (done = strokesDone, now = false) => {
+    if (strokeTimer.current) clearTimeout(strokeTimer.current);
+    setSaveState('Unsaved…');
+    const run = async () => {
+      try {
+        const r = await saveAnnotationStrokes(id, strokes.current, done);
+        setSaveState(`Strokes saved · ${r.items?.length ?? 0}${r.done ? ' · done' : ''}`);
+      } catch (err) {
+        setSaveState('Strokes not saved');
+        toast.error('Could not save strokes', { description: (err as Error).message });
+      }
+    };
+    if (now) run();
+    else strokeTimer.current = setTimeout(run, 500);
+  };
+
+  const strokeAt = (i = cur, player: number = strokePlayer) =>
+    strokes.current.find((x) => x.frame === frames[i] && x.player === player);
+
+  const setStroke = (type: StrokeType | null) => {
+    const f = frames[cur];
+    strokes.current = strokes.current.filter((x) => !(x.frame === f && x.player === strokePlayer));
+    if (type) strokes.current = [...strokes.current, { frame: f, player: strokePlayer, type }].sort((a, b) => a.frame - b.frame || a.player - b.player);
+    rerender();
+    draw();
+    saveStrokes();
+  };
+
+  const jumpStroke = (dir: 1 | -1) => {
+    const f = frames[cur];
+    const list = strokes.current.map((x) => x.frame).filter((x) => (dir > 0 ? x > f : x < f));
+    if (!list.length) return;
+    const target = dir > 0 ? Math.min(...list) : Math.max(...list);
+    const i = frames.indexOf(target);
+    if (i >= 0) goto(i);
   };
 
   const saveProbes = async () => {
@@ -403,7 +490,7 @@ export default function AnnotatorPage() {
       const next = names.slice(names.indexOf(selAnchor) + 1).find((n) => !(n in placed));
       if (next) setSelAnchor(next);
       fitCalib();
-    } else {
+    } else if (mode === 'probe') {
       const H = Hic();
       if (!H) {
         toast.error('Fit a homography first (Homography tab)');
@@ -498,6 +585,21 @@ export default function AnnotatorPage() {
           calib.current = { ...calib.current, anchors_px: a, checks_px: c };
           fitCalib();
         } else if (e.key === 'k' || e.key === 'K') setRole((r) => (r === 'fit' ? 'check' : 'fit'));
+      } else if (mode === 'strokes') {
+        const k = e.key.toLowerCase();
+        if (k === '1' || k === '2') {
+          setStrokePlayer(Number(k) as 1 | 2);
+        } else if (k in STROKE_KEYS) {
+          e.preventDefault();
+          setStroke(STROKE_KEYS[k]);
+        } else if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          setStroke(null);
+        } else if (k === '.') {
+          jumpStroke(1);
+        } else if (k === ',') {
+          jumpStroke(-1);
+        } else if (k === 'h') setShowSugg((v) => !v);
       } else if (mode === 'probe' && (e.key === 'Delete' || e.key === 'Backspace')) {
         probes.current = probes.current.slice(0, -1);
         rerender();
@@ -546,9 +648,9 @@ export default function AnnotatorPage() {
         </Link>
         <b title={job.name}>{job.name}</b>
         <div className="ann-tabs" role="tablist">
-          {(['players', 'calib', 'probe'] as Mode[]).map((m) => (
+          {(['players', 'strokes', 'calib', 'probe'] as Mode[]).map((m) => (
             <button key={m} type="button" role="tab" aria-selected={mode === m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>
-              {m === 'players' ? 'Players' : m === 'calib' ? 'Homography' : 'Probe points'}
+              {m === 'players' ? 'Players' : m === 'strokes' ? 'Strokes' : m === 'calib' ? 'Homography' : 'Probe points'}
             </button>
           ))}
         </div>
@@ -625,6 +727,90 @@ export default function AnnotatorPage() {
               <p className="ann-mono">
                 {doneCount}/{frames.length} frames done
               </p>
+            </section>
+          )}
+
+          {mode === 'strokes' && (
+            <section>
+              <h4>Player</h4>
+              <div className="ann-ids">
+                {([1, 2] as const).map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className={strokePlayer === n ? 'on' : ''}
+                    style={{ background: COLORS[n] }}
+                    onClick={() => setStrokePlayer(n)}
+                  >
+                    {n} {n === 1 ? 'Near' : 'Far'}
+                  </button>
+                ))}
+              </div>
+              <h4>Label this frame</h4>
+              <div className="ann-role">
+                {(Object.entries(STROKE_KEYS) as [string, StrokeType][]).map(([k, t]) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`btn dp-small ${strokeAt()?.type === t ? 'btn-primary' : 'btn-ghost'}`}
+                    onClick={() => setStroke(t)}
+                  >
+                    {t} <kbd>{k.toUpperCase()}</kbd>
+                  </button>
+                ))}
+                {strokeAt() && (
+                  <button type="button" className="btn btn-ghost danger dp-small" onClick={() => setStroke(null)}>
+                    Remove
+                  </button>
+                )}
+              </div>
+              <p className="ann-keys">
+                Step to the frame where the racket meets the ball, pick the player, then press <kbd>F</kbd> forehand, <kbd>B</kbd> backhand
+                or <kbd>O</kbd> overhead (serve or smash). <kbd>1</kbd>/<kbd>2</kbd> pick player · <kbd>Del</kbd> remove · <kbd>,</kbd>/<kbd>.</kbd>{' '}
+                previous / next label · <kbd>←</kbd>/<kbd>→</kbd> move (<kbd>Shift</kbd> ×10). Frames are every {job.step} source frame(s), so pick the
+                closest one.
+              </p>
+              <label className="dp-check">
+                <input
+                  type="checkbox"
+                  checked={strokesDone}
+                  onChange={(e) => {
+                    setStrokesDone(e.target.checked);
+                    saveStrokes(e.target.checked, true);
+                  }}
+                />
+                <span>
+                  <b>All swings in this clip are labelled</b>
+                  <span className="muted">Tick when finished, so the checklist counts this clip as done.</span>
+                </span>
+              </label>
+              <h4>Labels ({strokes.current.length})</h4>
+              <table className="ann-table">
+                <thead>
+                  <tr>
+                    <th>frame</th>
+                    <th>player</th>
+                    <th>type</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {strokes.current.map((x) => (
+                    <tr
+                      key={`${x.frame}-${x.player}`}
+                      className={x.frame === frames[cur] ? 'sel' : ''}
+                      onClick={() => {
+                        const i = frames.indexOf(x.frame);
+                        if (i >= 0) goto(i);
+                        setStrokePlayer(x.player);
+                      }}
+                    >
+                      <td>{x.frame}</td>
+                      <td>P{x.player}</td>
+                      <td>{x.type}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </section>
           )}
 

@@ -148,6 +148,10 @@ def add_run(zf: zipfile.ZipFile, run_dir: Path, run_id: str, meta: Dict[str, obj
     if (run_dir / "tracks.csv").exists():
         zf.write(run_dir / "tracks.csv", f"{run_id}/tracks.csv")
         run_meta["files"].append("tracks.csv")
+    for extra in ("strokes.json", "pose_keypoints.npz"):  # inputs for re-analysis (src.reanalysis)
+        if (run_dir / extra).exists():
+            zf.write(run_dir / extra, f"{run_id}/{extra}")
+            run_meta["files"].append(extra)
     if (run_dir / "court_analytics.png").exists():
         zf.write(run_dir / "court_analytics.png", f"{run_id}/court_analytics.png")
         run_meta["files"].append("court_analytics.png")

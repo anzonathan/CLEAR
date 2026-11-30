@@ -67,6 +67,8 @@ services:
       CLEAR_YOLO_IMGSZ: ${CLEAR_YOLO_IMGSZ:-640}
       CLEAR_FIELD_TARGET_FPS: ${CLEAR_FIELD_TARGET_FPS:-15}
       CLEAR_COURT_SEG_WEIGHTS: ${CLEAR_COURT_SEG_WEIGHTS:-}
+      CLEAR_POSE_WEIGHTS: ${CLEAR_POSE_WEIGHTS:-/app/models/yolov8n-pose.pt}
+      CLEAR_STROKES: ${CLEAR_STROKES:-1}
 
       # Email (console backend unless SMTP is configured)
       EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.console.EmailBackend}

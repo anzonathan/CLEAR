@@ -175,6 +175,76 @@ def create_game(user, body):
     return game
 
 
+def attach_end(game, user, body):
+    """``{end, upload_id}``: put a finished upload in as one end of an existing finished game.
+
+    Only an end with no recorded video yet can take a file, so nothing is overwritten.
+    """
+    from src.video_meta import recorded_at
+
+    from .media import video_info
+
+    body = body if isinstance(body, dict) else {}
+    end = body.get('end')
+    if end not in END_LABEL:
+        raise GameError('end must be end_a or end_b.')
+    if game.status != 'completed':
+        raise GameError('Only finished games can take an uploaded recording.')
+    if game.analysis_status == 'running':
+        raise GameError('Wait for the analysis to finish first.', status=409)
+    have = {cam for cam, path in services.recording_files(game) if path.exists()}
+    if services.camera_for_end(game, end) in have:
+        raise GameError(f'{END_LABEL[end]} already has a recording.', status=409)
+    upload_id = str(body.get('upload_id') or '')
+    meta = annotations._load_upload(upload_id, user)
+    if meta['received'] != meta['size']:
+        raise GameError(f'Upload incomplete ({meta["received"]} of {meta["size"]} bytes).', status=409)
+    src_path = annotations.uploads_dir() / f'{upload_id}{meta["ext"]}'
+    info = video_info(src_path)
+    if not info['frames'] or not info['width']:
+        raise GameError(f'"{meta["file_name"]}" could not be read. Is it a supported video?')
+    found = recorded_at(src_path)
+
+    manager = services.require_manager()
+    rec_id = game.recording_id or generate_id()
+    root = Path(manager.data_dir) / 'recordings' / rec_id
+    root.mkdir(parents=True, exist_ok=True)
+    meta_path = root / 'meta.json'
+    rec = json.loads(meta_path.read_text()) if meta_path.exists() else {
+        'id': rec_id, 'name': game.title, 'created_at': timezone.now().isoformat(), 'source': 'upload',
+        'fps': info['fps'], 'cameras': [],
+    }
+    cam = f'{UPLOAD_CAMERA_PREFIX}{generate_id()[:12]}'
+    dst = root / f'{cam}_raw.mp4'
+    shutil.move(str(src_path), dst)
+    try:
+        rec['cameras'] = [c for c in rec.get('cameras') or [] if c.get('end') != end] + [{
+            'camera_id': cam, 'end': end, 'frames': info['frames'], 'fps': info['fps'],
+            'width': info['width'], 'height': info['height'], 'duration_s': info['duration_s'],
+            'file_name': meta['file_name'],
+            'files': [{'name': 'raw', 'filename': dst.name, 'bytes': dst.stat().st_size}],
+            'start_at': found['at'] if found else None,
+            'start_at_source': found['source'] if found else None,
+        }]
+        meta_path.write_text(json.dumps(rec, indent=2))
+        game.recording_id = rec_id
+        if end == 'end_a':
+            game.camera_a_id = cam
+        else:
+            game.camera_b_id = cam
+        game.save(update_fields=['recording_id', 'camera_a_id', 'camera_b_id', 'updated_at'])
+    except Exception:
+        shutil.move(str(dst), src_path)  # give the upload back so it can be retried
+        raise
+    annotations._upload_meta_path(upload_id).unlink(missing_ok=True)
+    if len(services.recording_files(game)) == 2 and not (game.sync or {}).get('confirmed'):
+        sug = suggest_sync(game)
+        if sug.get('offset_s') is not None:
+            game.sync = {'offset_s': sug['offset_s'], 'source': sug['source'], 'confirmed': False}
+            game.save(update_fields=['sync', 'updated_at'])
+    return game
+
+
 # ------------------------------------------------------------------ timing / sync
 def end_timing(game, end):
     """What is known about when one end's video was recorded."""

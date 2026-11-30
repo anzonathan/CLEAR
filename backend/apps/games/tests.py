@@ -1397,6 +1397,43 @@ class UploadGameTests(TestCase):
         self.assertEqual(runs['end_b_s1']['video_start_at'], '2026-11-04T13:28:23+00:00')  # 22.5 + segment 0.5 s
         self.assertEqual(runs['end_a_full']['sync_offset_s'], 2.4)
 
+    def test_pending_uploads_resume_and_attach_to_existing_game(self):
+        a = self._upload('a', 'near.mov')
+        resp = self.client.post('/api/dev/games/upload/', {'connection_id': self.conn.id, 'ends': {'end_a': a}}, format='json')
+        self.assertEqual(resp.status_code, 201, resp.content)
+        g = resp.json()
+        self.assertEqual(g['recorded'], 1)
+
+        # A part-sent file: picking the same file again resumes the same upload.
+        data = self.files['b'].read_bytes()
+        init = self.client.post('/api/dev/annotations/uploads/', {'file_name': 'far.mp4', 'size': len(data)}, format='json').json()
+        self.client.put(f'/api/dev/annotations/uploads/{init["upload_id"]}/?offset=0', data[:1000], content_type='application/octet-stream')
+        again = self.client.post('/api/dev/annotations/uploads/', {'file_name': 'far.mp4', 'size': len(data)}, format='json').json()
+        self.assertEqual((again['upload_id'], again['received']), (init['upload_id'], 1000))
+        pending = self.client.get('/api/dev/games/pending-uploads/').json()
+        self.assertEqual([(p['id'], p['complete']) for p in pending], [(init['upload_id'], False)])
+        bad = self.client.post(f'/api/dev/games/{g["id"]}/attach-upload/', {'end': 'end_b', 'upload_id': init['upload_id']}, format='json')
+        self.assertEqual(bad.status_code, 409)
+        r = self.client.put(f'/api/dev/annotations/uploads/{init["upload_id"]}/?offset=1000', data[1000:], content_type='application/octet-stream')
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertTrue(self.client.get('/api/dev/games/pending-uploads/').json()[0]['complete'])
+
+        # End A is taken; End B takes the file and the game now has both ends.
+        taken = self.client.post(f'/api/dev/games/{g["id"]}/attach-upload/', {'end': 'end_a', 'upload_id': init['upload_id']}, format='json')
+        self.assertEqual(taken.status_code, 409)
+        resp = self.client.post(f'/api/dev/games/{g["id"]}/attach-upload/', {'end': 'end_b', 'upload_id': init['upload_id']}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()['recorded'], 2)
+        game = Game.objects.get(id=g['id'])
+        self.assertTrue(game.camera_b_id.startswith('up-'))
+        self.assertEqual(self.client.get('/api/dev/games/pending-uploads/').json(), [])
+
+        # Discard removes a waiting upload and its file.
+        c = self._upload('a', 'spare.mp4')
+        self.assertEqual(self.client.delete(f'/api/dev/games/pending-uploads/{c}/').status_code, 204)
+        self.assertEqual(self.client.get('/api/dev/games/pending-uploads/').json(), [])
+        self.assertEqual(self.client.delete(f'/api/dev/games/pending-uploads/{c}/').status_code, 404)
+
     def test_calibration_from_annotator_lands_on_upload_camera(self):
         g = self._game()
         clip = {'game_id': g['id'], 'end': 'end_a', 'segment_id': None}

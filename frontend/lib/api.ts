@@ -583,6 +583,32 @@ export interface VideoPrepare {
   duration_s: number;
 }
 
+export interface PendingUpload {
+  id: string;
+  file_name: string;
+  size: number;
+  received: number;
+  complete: boolean;
+  created_at: string;
+}
+
+/** Uploads waiting on the server (finished, or part-sent and resumable), not yet in a game. */
+export async function getPendingUploads() {
+  return request<PendingUpload[]>('/api/dev/games/pending-uploads/');
+}
+
+export async function discardPendingUpload(id: string) {
+  return request<void>(`/api/dev/games/pending-uploads/${id}/`, { method: 'DELETE' });
+}
+
+/** A finished upload becomes the missing end of an existing finished game. */
+export async function attachUploadToGame(gameId: string, end: GameEnd, uploadId: string) {
+  return request<DevGame>(`/api/dev/games/${gameId}/attach-upload/`, {
+    method: 'POST',
+    body: JSON.stringify({ end, upload_id: uploadId }),
+  });
+}
+
 export async function getDevGames(status?: GameStatus) {
   return request<DevGame[]>(`/api/dev/games/${status ? `?status=${status}` : ''}`);
 }
@@ -1161,12 +1187,14 @@ export async function uploadAnnotationVideo(
  * (``uploadAnnotationVideo``) or part of a game (``createUploadGame``).
  */
 export async function uploadVideoFile(file: File, onProgress?: (fraction: number) => void) {
-  const init = await request<{ upload_id: string; chunk_bytes: number }>('/api/dev/annotations/uploads/', {
+  // The server resumes a part-sent upload of the same file name and size, and says how much it has.
+  const init = await request<{ upload_id: string; chunk_bytes: number; received?: number }>('/api/dev/annotations/uploads/', {
     method: 'POST',
     body: JSON.stringify({ file_name: file.name, size: file.size }),
   });
   const url = `${API_URL}/api/dev/annotations/uploads/${init.upload_id}/`;
-  let offset = 0;
+  let offset = init.received ?? 0;
+  if (offset) onProgress?.(offset / file.size);
   let retries = 0;
   while (offset < file.size) {
     const chunk = file.slice(offset, offset + init.chunk_bytes);

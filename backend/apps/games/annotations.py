@@ -34,7 +34,7 @@ DEFAULT_STEP = 2
 MAX_FRAMES_DEFAULT = 600
 MAX_FRAMES_LIMIT = 3000
 MAX_IDS = 4
-MAX_UPLOAD_BYTES = 4 * 1024 ** 3
+MAX_UPLOAD_BYTES = 20 * 1024 ** 3  # long phone recordings run to several GB
 MAX_CHUNK_BYTES = 64 * 1024 ** 2
 VIDEO_EXTS = {'.mp4', '.mov', '.m4v', '.avi', '.mkv', '.webm'}
 UPLOAD_ID_RE = re.compile(r'^[A-Za-z0-9_-]{8,40}$')
@@ -277,12 +277,50 @@ def init_upload(user, file_name, size):
         raise GameError('size must be the file size in bytes.')
     if not 0 < size <= MAX_UPLOAD_BYTES:
         raise GameError(f'Files up to {MAX_UPLOAD_BYTES // 1024 ** 3} GB are supported.')
+    # Same user, same file name and size, not finished: resume it instead of starting over.
+    # The client then gets a 409 with the offset to continue from.
+    for mp in uploads_dir().glob('*.json'):
+        try:
+            old = json.loads(mp.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (old.get('user_id') == user.id and old.get('file_name') == name and old.get('size') == size
+                and old.get('received', 0) < size and (uploads_dir() / f'{old["id"]}{old["ext"]}').exists()):
+            return {'upload_id': old['id'], 'chunk_bytes': 16 * 1024 ** 2, 'received': old.get('received', 0)}
     upload_id = generate_id()
     meta = {'id': upload_id, 'user_id': user.id, 'file_name': name, 'ext': ext, 'size': size,
             'received': 0, 'created_at': timezone.now().isoformat()}
     (uploads_dir() / f'{upload_id}{ext}').write_bytes(b'')
     _upload_meta_path(upload_id).write_text(json.dumps(meta))
-    return {'upload_id': upload_id, 'chunk_bytes': 16 * 1024 ** 2}
+    return {'upload_id': upload_id, 'chunk_bytes': 16 * 1024 ** 2, 'received': 0}
+
+
+def list_uploads(user):
+    """The user's uploads still waiting on the server (finished or not), newest first."""
+    out = []
+    for mp in uploads_dir().glob('*.json'):
+        try:
+            meta = json.loads(mp.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if meta.get('user_id') != user.id:
+            continue
+        path = uploads_dir() / f'{meta["id"]}{meta.get("ext", "")}'
+        if not path.exists():
+            continue
+        out.append({
+            'id': meta['id'], 'file_name': meta.get('file_name'), 'size': meta.get('size'),
+            'received': meta.get('received', 0), 'complete': meta.get('received') == meta.get('size'),
+            'created_at': meta.get('created_at'),
+        })
+    out.sort(key=lambda m: m.get('created_at') or '', reverse=True)
+    return out
+
+
+def discard_upload(user, upload_id):
+    meta = _load_upload(upload_id, user)
+    (uploads_dir() / f'{upload_id}{meta["ext"]}').unlink(missing_ok=True)
+    _upload_meta_path(upload_id).unlink(missing_ok=True)
 
 
 def append_chunk(user, upload_id, offset, stream, length):

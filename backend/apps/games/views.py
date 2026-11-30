@@ -350,6 +350,29 @@ class DevGameViewSet(ReplayMixin, viewsets.ReadOnlyModelViewSet):
             return _error(exc)
         return Response(self.get_serializer(game).data, status=status.HTTP_201_CREATED)
 
+    @action(detail=False, methods=['get'], url_path='pending-uploads')
+    def pending_uploads(self, request):
+        """The developer's uploads waiting on the server, finished or part-sent, to assign to games."""
+        return Response(annotations.list_uploads(request.user))
+
+    @action(detail=False, methods=['delete'], url_path=r'pending-uploads/(?P<upload_id>[A-Za-z0-9_-]+)')
+    def discard_pending_upload(self, request, upload_id=None):
+        try:
+            annotations.discard_upload(request.user, upload_id)
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=['post'], url_path='attach-upload')
+    def attach_upload(self, request, pk=None):
+        """``{end, upload_id}``: a finished upload becomes the missing end of this game."""
+        game = self.get_object()
+        try:
+            game = uploads.attach_end(game, request.user, request.data)
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(self.get_serializer(game).data)
+
     @action(detail=True, methods=['get', 'put'])
     def sync(self, request, pk=None):
         """GET: when each end was recorded and a suggested offset. PUT ``{offset_s}``: save the offset

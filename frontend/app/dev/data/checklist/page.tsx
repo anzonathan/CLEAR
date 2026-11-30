@@ -61,8 +61,12 @@ function StepCell({
         </button>
       );
     } else if (name === 'calibrated') {
+      // Uploaded recordings have no live camera: calibrate them on a frame from the game page.
       fix = (
-        <Link className="btn btn-ghost dp-small" href={`/dev/games/${clip.game_id}/calibrate/${clip.ref.end}`}>
+        <Link
+          className="btn btn-ghost dp-small"
+          href={clip.uploaded ? `/dev/games/${clip.game_id}` : `/dev/games/${clip.game_id}/calibrate/${clip.ref.end}`}
+        >
           Calibrate
         </Link>
       );
@@ -262,7 +266,11 @@ function ChecklistPage() {
             </button>
           )}
           {uncalibrated.map((c) => (
-            <Link key={`${c.game_id}:${c.ref.end}`} className="btn btn-ghost dp-small" href={`/dev/games/${c.game_id}/calibrate/${c.ref.end}`}>
+            <Link
+              key={`${c.game_id}:${c.ref.end}`}
+              className="btn btn-ghost dp-small"
+              href={c.uploaded ? `/dev/games/${c.game_id}` : `/dev/games/${c.game_id}/calibrate/${c.ref.end}`}
+            >
               Calibrate {c.end_label} ({c.label.split(' · ')[0]})
             </Link>
           ))}

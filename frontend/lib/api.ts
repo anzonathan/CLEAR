@@ -293,6 +293,8 @@ export interface CameraSlotState {
   /** A developer is calibrating: cameras run, nothing is recorded. */
   preview?: boolean;
   missing?: boolean;
+  /** An uploaded file, not a live camera: calibrate it on a frame in the annotator. */
+  uploaded?: boolean;
 }
 
 export interface GameEndSlot {
@@ -504,6 +506,67 @@ export interface DevGame {
   next_game_id: string | null;
   recording_state: RecordingState;
   created_at: string;
+  /** The recording was uploaded, not filmed live. */
+  uploaded: boolean;
+  sync: GameSync | Record<string, never>;
+}
+
+/** offset_s = start of End B's video minus start of End A's video (seconds). */
+export interface GameSync {
+  offset_s: number;
+  source: 'manual' | 'frame_timestamps' | 'recorded_at';
+  confirmed: boolean;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface EndTiming {
+  camera_id: string;
+  frames: number | null;
+  fps: number | null;
+  duration_s: number | null;
+  file_name: string | null;
+  start_at: string | null;
+  start_source: 'frame_timestamps' | 'quicktime_creationdate' | 'mvhd' | 'manual' | null;
+  timestamps: boolean;
+  measured_fps?: number | null;
+  drift_s?: number | null;
+  gap_count?: number;
+  gaps?: { after_frame: number; gap_s: number }[];
+}
+
+export interface SyncState {
+  sync: GameSync | Record<string, never>;
+  suggested: { offset_s: number | null; source: GameSync['source'] | null; detail: string };
+  ends: Record<GameEnd, EndTiming | null>;
+  uploaded: boolean;
+}
+
+export interface PlayerPair {
+  id: string;
+  players: (string | null)[];
+}
+
+export async function getGameSync(id: string) {
+  return request<SyncState>(`/api/dev/games/${id}/sync/`);
+}
+
+export async function saveGameSync(id: string, offset_s: number, source: GameSync['source'] = 'manual') {
+  return request<SyncState>(`/api/dev/games/${id}/sync/`, { method: 'PUT', body: JSON.stringify({ offset_s, source }) });
+}
+
+export async function getPlayerPairs() {
+  return request<PlayerPair[]>('/api/dev/games/pairs/');
+}
+
+export async function createUploadGame(body: {
+  connection_id: string;
+  title?: string;
+  court_mode?: 'singles' | 'doubles';
+  ends: Partial<Record<GameEnd, string>>;
+  start_at?: Partial<Record<GameEnd, string>>;
+}) {
+  return request<DevGame>('/api/dev/games/upload/', { method: 'POST', body: JSON.stringify(body) });
 }
 
 export type VideoKind = 'raw' | 'annotated';
@@ -771,6 +834,8 @@ export interface ChecklistClip {
   label: string;
   available: boolean;
   game_id?: string;
+  /** The recording was uploaded: calibrate on a frame, not a live camera. */
+  uploaded?: boolean;
   steps: Record<ChecklistStepName, ChecklistStep>;
   exported: {
     analysis: boolean;
@@ -1084,6 +1149,18 @@ export async function uploadAnnotationVideo(
   job: { name?: string; start_s?: number; end_s?: number | null; options: AnnotationOptions },
   onProgress?: (fraction: number) => void
 ) {
+  const uploadId = await uploadVideoFile(file, onProgress);
+  return request<AnnotationJobSummary>(`/api/dev/annotations/uploads/${uploadId}/finish/`, {
+    method: 'POST',
+    body: JSON.stringify(job),
+  });
+}
+
+/**
+ * Send a video in chunks and return its upload id. The upload then becomes an annotation job
+ * (``uploadAnnotationVideo``) or part of a game (``createUploadGame``).
+ */
+export async function uploadVideoFile(file: File, onProgress?: (fraction: number) => void) {
   const init = await request<{ upload_id: string; chunk_bytes: number }>('/api/dev/annotations/uploads/', {
     method: 'POST',
     body: JSON.stringify({ file_name: file.name, size: file.size }),
@@ -1110,7 +1187,7 @@ export async function uploadAnnotationVideo(
     if (resume) offset = Number(resume[1]);
     else if (++retries > 3) throw new Error(body.error || 'Upload failed. Check your connection and try again.');
   }
-  return request<AnnotationJobSummary>(`${url.replace(API_URL, '')}finish/`, { method: 'POST', body: JSON.stringify(job) });
+  return init.upload_id;
 }
 
 // Replay and per-person stats. 'app' = the two players' API, 'dev' = developers.

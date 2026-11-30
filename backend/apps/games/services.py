@@ -40,6 +40,10 @@ def camera_state(camera_id):
     if not camera_id:
         return None
     manager = get_field_manager()
+    if str(camera_id).startswith('up-'):  # an uploaded recording (apps.games.uploads): no live camera
+        path = manager.registry.calibration_path(camera_id) if manager else None
+        return {'id': camera_id, 'online': False, 'active': False, 'uploaded': True,
+                'calibrated': bool(path and path.exists())}
     cam = manager.get_camera(camera_id) if manager else None
     if cam is None:
         return {'id': camera_id, 'online': False, 'active': False, 'missing': True}
@@ -571,6 +575,15 @@ def export_runs(game, segment_ids=None):
     }
     analysis = game.analysis or {}
     runs = []
+    from .uploads import run_time_meta
+
+    def timing(end, start_s=0.0):
+        try:
+            return run_time_meta(game, end, start_s)
+        except Exception:  # timing is extra metadata; never block an export on it
+            log.warning('No timing metadata for game %s %s', game.id, end, exc_info=True)
+            return {}
+
     if segment_ids is None:
         for end, rep in (analysis.get('cameras') or {}).items():
             cam = rep.get('camera_id') or camera_for_end(game, end)
@@ -579,7 +592,7 @@ def export_runs(game, segment_ids=None):
                 'run_id': f'{end}_full',
                 'meta': {**common, 'end': end, 'camera_id': cam, 'segment_id': None,
                          'label': f'{END_LABEL.get(end, end)} full recording',
-                         'calibrated': rep.get('calibrated')},
+                         'calibrated': rep.get('calibrated'), **timing(end)},
             })
     by_id = {s['id']: s for s in (game.segments or [])}
     wanted = list(by_id) if segment_ids is None else segment_ids
@@ -594,6 +607,6 @@ def export_runs(game, segment_ids=None):
             'meta': {**common, 'end': seg['end'], 'camera_id': camera_for_end(game, seg['end']),
                      'segment_id': sid, 'label': seg['label'],
                      'segment_start_s': seg['start_s'], 'segment_end_s': seg['end_s'],
-                     'calibrated': seg_reports[sid].get('calibrated')},
+                     'calibrated': seg_reports[sid].get('calibrated'), **timing(seg['end'], seg['start_s'])},
         })
     return runs

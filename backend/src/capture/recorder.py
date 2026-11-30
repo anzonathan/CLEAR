@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -12,8 +13,59 @@ import cv2
 import numpy as np
 
 
+TIMESTAMPS_SUFFIX = "_frames.csv"
+
+
+def _iso(t: float) -> str:
+    return datetime.fromtimestamp(t, tz=timezone.utc).isoformat()
+
+
+def read_frame_times(path: Path) -> List[float]:
+    """Wall-clock time (unix seconds) of each written frame, from a ``*_frames.csv`` sidecar."""
+    times: List[float] = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            next(fh, None)  # header
+            for line in fh:
+                parts = line.strip().split(",")
+                if len(parts) >= 2:
+                    times.append(float(parts[1]))
+    except (OSError, ValueError):
+        return []
+    return times
+
+
+def timing_summary(times: List[float], nominal_fps: float) -> Dict[str, object]:
+    """First/last frame time, measured fps and gaps (pauses or dropped stretches) of a recording."""
+    if not times:
+        return {}
+    out: Dict[str, object] = {"first_frame_at": _iso(times[0]), "last_frame_at": _iso(times[-1])}
+    if len(times) < 2:
+        return out
+    dts = np.diff(np.asarray(times, dtype=np.float64))
+    med = float(np.median(dts)) or 1.0 / max(1.0, nominal_fps)
+    gap_mask = dts > max(1.0, 5 * med)
+    gaps = [{"after_frame": int(i), "gap_s": round(float(dts[i]), 3)} for i in np.flatnonzero(gap_mask)]
+    active_s = float(dts[~gap_mask].sum())
+    out.update(
+        measured_fps=round((len(dts) - len(gaps)) / active_s, 3) if active_s > 0 else None,
+        wall_span_s=round(times[-1] - times[0], 3),
+        # Drift: video time (frames / nominal fps) minus wall time, gaps left out. Negative means
+        # the camera delivered fewer frames than the nominal rate, so the video plays fast.
+        video_minus_wall_s=round((len(dts) - len(gaps)) / max(1.0, nominal_fps) - active_s, 3),
+        gaps=gaps[:100],
+        gap_count=len(gaps),
+    )
+    return out
+
+
 class CameraRecorder:
-    """Writes one raw and one annotated MP4 for a single camera."""
+    """Writes one raw and one annotated MP4 for a single camera, plus a per-frame timestamp sidecar.
+
+    ``<camera>_frames.csv`` holds ``frame,t_unix`` for every frame written: the server's wall
+    clock when the frame was recorded. It shows pause gaps and frame-rate drift, and lines up
+    two cameras of one recording on real time.
+    """
 
     def __init__(self, camera_id: str, out_dir: Path, fps: float) -> None:
         self.camera_id = camera_id
@@ -21,6 +73,9 @@ class CameraRecorder:
         self.fps = max(1.0, float(fps))
         self.raw_path = out_dir / f"{camera_id}_raw.mp4"
         self.annot_path = out_dir / f"{camera_id}_annot.mp4"
+        self.times_path = out_dir / f"{camera_id}{TIMESTAMPS_SUFFIX}"
+        self._times_fh = None
+        self._first_t: Optional[float] = None
         self._raw_writer: Optional[cv2.VideoWriter] = None
         self._annot_writer: Optional[cv2.VideoWriter] = None
         self._size: Optional[tuple[int, int]] = None
@@ -40,7 +95,7 @@ class CameraRecorder:
         self._raw_writer = cv2.VideoWriter(str(self.raw_path), fourcc, self.fps, size)
         self._annot_writer = cv2.VideoWriter(str(self.annot_path), fourcc, self.fps, size)
 
-    def write(self, raw_frame: np.ndarray, annotated: np.ndarray) -> None:
+    def write(self, raw_frame: np.ndarray, annotated: np.ndarray, t: Optional[float] = None) -> None:
         with self.lock:
             if self.paused:
                 return
@@ -49,7 +104,19 @@ class CameraRecorder:
                 self._raw_writer.write(raw_frame)
             if self._annot_writer is not None and self._annot_writer.isOpened():
                 self._annot_writer.write(annotated)
+            self._log_time(time.time() if t is None else float(t))
             self.frame_count += 1
+
+    def _log_time(self, t: float) -> None:
+        try:
+            if self._times_fh is None:
+                self._times_fh = open(self.times_path, "w", encoding="utf-8", buffering=1 << 16)
+                self._times_fh.write("frame,t_unix\n")
+            self._times_fh.write(f"{self.frame_count},{t:.4f}\n")
+        except OSError:
+            self._times_fh = None  # timestamps are best effort; never stop the video
+        if self._first_t is None:
+            self._first_t = t
 
     def finalize(self) -> Dict[str, object]:
         with self.lock:
@@ -59,15 +126,20 @@ class CameraRecorder:
             if self._annot_writer is not None:
                 self._annot_writer.release()
                 self._annot_writer = None
+            if self._times_fh is not None:
+                self._times_fh.close()
+                self._times_fh = None
         files = []
-        for name, path in (("raw", self.raw_path), ("annotated", self.annot_path)):
+        for name, path in (("raw", self.raw_path), ("annotated", self.annot_path), ("timestamps", self.times_path)):
             if path.exists():
                 files.append({"name": name, "filename": path.name, "bytes": path.stat().st_size})
-        return {
+        out: Dict[str, object] = {
             "camera_id": self.camera_id,
             "frames": self.frame_count,
             "files": files,
         }
+        out.update(timing_summary(read_frame_times(self.times_path), self.fps))
+        return out
 
 
 class RecordingSession:

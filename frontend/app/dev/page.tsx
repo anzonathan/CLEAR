@@ -74,6 +74,9 @@ export default function DevHome() {
           <h3>Game analysis</h3>
           <p className="muted">Every paired game: watch it live or analyse the recording.</p>
         </div>
+        <Link href="/dev/games/upload" className="btn btn-primary">
+          Upload recordings
+        </Link>
       </div>
 
       {loading ? (

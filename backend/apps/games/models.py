@@ -81,6 +81,9 @@ class Game(models.Model):
     player_map = models.JSONField(default=dict, blank=True)
     # Per-person stats computed from player_map and the analysis files; null until assigned.
     player_stats = models.JSONField(null=True, blank=True)
+    # Time alignment of the two ends' videos (apps.games.uploads):
+    # {offset_s: start of End B video - start of End A video, source, confirmed, updated_by, updated_at}
+    sync = models.JSONField(default=dict, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

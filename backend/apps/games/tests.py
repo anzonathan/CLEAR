@@ -1271,3 +1271,163 @@ class ApplyCalibrationTests(TestCase):
         cal = CourtCalibrator(anchors_px={k: tuple(v) for k, v in noisy.items()})
         self.assertGreater(cal.loo_error_cm, exact.loo_error_cm)
         self.assertIsNone(CourtCalibrator(anchors_px={k: tuple(self.big[k]) for k in list(self.big)[:4]}).loo_error_cm)
+
+
+class UploadGameTests(TestCase):
+    """Uploaded recordings become games: same trimming, analysis, calibration and export path."""
+
+    def setUp(self):
+        import json
+
+        from src.capture.recorder import get_recording
+
+        User = get_user_model()
+        self.dev = User.objects.create_user(email='devup@example.com', password='x', name='Dev', role='developer')
+        self.player = User.objects.create_user(email='pup@example.com', password='x', name='P')
+        other = User.objects.create_user(email='oup@example.com', password='x', name='O')
+        self.conn = Connection.objects.create(user_a=other, user_b=self.player)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name)
+        data_dir = self.data_dir
+        self.manager = SimpleNamespace(
+            data_dir=str(data_dir),
+            registry=SimpleNamespace(calibration_path=lambda cid: data_dir / 'cameras' / cid / 'calib.json'),
+            get_camera=lambda cid: None,
+            get_recording=lambda rid: get_recording(data_dir, rid),
+            save_calibration=lambda *a, **k: None,  # live cameras only: upload cameras never reach it
+            _runtime_for=lambda cid: None,
+        )
+        for target in ('apps.games.services.get_field_manager', 'apps.games.views.get_field_manager',
+                       'apps.field.views.get_field_manager'):
+            p = mock.patch(target, return_value=self.manager)
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = APIClient()
+        self.client.force_authenticate(self.dev)
+        self.json = json
+        src = self.data_dir / 'src'
+        src.mkdir()
+        _write_mp4v(src / 'a.mp4', frames=60, size=(320, 180))
+        _write_mp4v(src / 'b.mp4', frames=45, size=(320, 180))
+        self.files = {'a': src / 'a.mp4', 'b': src / 'b.mp4'}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _upload(self, key, name):
+        data = self.files[key].read_bytes()
+        uid = self.client.post('/api/dev/annotations/uploads/', {'file_name': name, 'size': len(data)}, format='json').json()['upload_id']
+        r = self.client.put(f'/api/dev/annotations/uploads/{uid}/?offset=0', data, content_type='application/octet-stream')
+        self.assertEqual(r.status_code, 200, r.content)
+        return uid
+
+    def _game(self):
+        a, b = self._upload('a', 'near.mov'), self._upload('b', 'far.mp4')
+        resp = self.client.post('/api/dev/games/upload/', {
+            'connection_id': self.conn.id, 'title': 'Saturday set',
+            'ends': {'end_a': a, 'end_b': b},
+            'start_at': {'end_a': '2026-11-04T13:28:20Z', 'end_b': '2026-11-04T13:28:22.5Z'},
+        }, format='json')
+        self.assertEqual(resp.status_code, 201, resp.content)
+        return resp.json()
+
+    def test_pairs_listing_is_for_developers(self):
+        rows = self.client.get('/api/dev/games/pairs/').json()
+        self.assertEqual(rows, [{'id': self.conn.id, 'players': ['O', 'P']}])
+        c = APIClient()
+        c.force_authenticate(self.player)
+        self.assertEqual(c.get('/api/dev/games/pairs/').status_code, 403)
+
+    def test_two_files_become_one_game_with_sync(self):
+        g = self._game()
+        self.assertEqual((g['status'], g['uploaded'], g['recorded'], g['title']), ('completed', True, 2, 'Saturday set'))
+        self.assertTrue(g['ends']['end_a']['camera']['uploaded'])
+        self.assertFalse(g['ends']['end_a']['camera']['calibrated'])
+        self.assertEqual(g['sync'], {'offset_s': 2.5, 'source': 'recorded_at', 'confirmed': False})
+        self.assertEqual(g['started_at'][:19], '2026-11-04T13:28:20')
+        game = Game.objects.get(id=g['id'])
+        files = services.recording_files(game)
+        self.assertEqual(len(files), 2)
+        self.assertTrue(all(p.exists() and p.name.startswith('up-') for _, p in files))
+        self.assertEqual(list((self.data_dir / 'annotations' / 'uploads').glob('*.json')), [])  # uploads consumed
+
+        state = self.client.get(f'/api/dev/games/{g["id"]}/sync/').json()
+        self.assertEqual(state['suggested']['offset_s'], 2.5)
+        self.assertEqual(state['ends']['end_b']['start_source'], 'manual')
+        self.assertEqual(state['ends']['end_a']['frames'], 60)
+        resp = self.client.put(f'/api/dev/games/{g["id"]}/sync/', {'offset_s': 2.4}, format='json')
+        self.assertEqual(resp.json()['sync']['offset_s'], 2.4)
+        self.assertTrue(resp.json()['sync']['confirmed'])
+        self.assertEqual(self.client.put(f'/api/dev/games/{g["id"]}/sync/', {'offset_s': 'x'}, format='json').status_code, 400)
+
+        # Trimming is segments, exactly as for live recordings.
+        segs = [{'id': 's1', 'end': 'end_b', 'label': 'Rally', 'start_s': 0.5, 'end_s': 1.2}]
+        self.assertEqual(self.client.put(f'/api/dev/games/{g["id"]}/segments/', {'segments': segs}, format='json').status_code, 200)
+
+        # Exports carry each run's wall-clock start and the sync offset.
+        game.refresh_from_db()
+        game.analysis = {'cameras': {'end_a': {'camera_id': game.camera_a_id}},
+                         'segments': {'s1': {'end': 'end_b'}}}
+        game.save()
+        runs = {r['run_id']: r['meta'] for r in services.export_runs(game)}
+        self.assertEqual(runs['end_a_full']['video_start_at'][:19], '2026-11-04T13:28:20')
+        self.assertEqual(runs['end_b_s1']['video_start_at'], '2026-11-04T13:28:23+00:00')  # 22.5 + segment 0.5 s
+        self.assertEqual(runs['end_a_full']['sync_offset_s'], 2.4)
+
+    def test_calibration_from_annotator_lands_on_upload_camera(self):
+        g = self._game()
+        clip = {'game_id': g['id'], 'end': 'end_a', 'segment_id': None}
+        with mock.patch('apps.games.annotations.threading.Thread',
+                        new=lambda target, args, daemon: SimpleNamespace(start=lambda: target(*args))), \
+                mock.patch('apps.games.annotations.close_old_connections'), \
+                mock.patch('apps.games.annotations._prelabel', return_value={}):
+            resp = self.client.post('/api/dev/annotations/', {'clips': [clip], 'options': {'step': 10}}, format='json')
+        self.assertEqual(resp.status_code, 202, resp.content)
+        job_id = resp.json()[0]['id']
+        import cv2
+        from src.calibration.court_geometry import ANCHOR_COORDS_M
+
+        H = np.array([[10.0, 2.0, 25.0], [0.25, 3.0, 5.0], [0.0, 0.01, 1.0]])
+        names = ['far_left_doubles', 'far_right_doubles', 'near_right_doubles', 'near_left_doubles', 'net_center']
+        pts = {n: cv2.perspectiveTransform(np.array([[ANCHOR_COORDS_M[n]]], dtype=np.float64), H)[0, 0].tolist() for n in names}
+        self.assertTrue(self.client.post(f'/api/dev/annotations/{job_id}/calibration/', {'anchors_px': pts}, format='json').json()['ok'])
+        resp = self.client.post(f'/api/dev/annotations/{job_id}/apply-calibration/', {}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        cam = Game.objects.get(id=g['id']).camera_a_id
+        self.assertTrue((self.data_dir / 'cameras' / cam / 'calib.json').exists())
+        self.assertTrue(self.client.get(f'/api/dev/games/{g["id"]}/').json()['ends']['end_a']['camera']['calibrated'])
+
+    def test_single_file_and_bad_requests(self):
+        a = self._upload('a', 'one.mp4')
+        bad = self.client.post('/api/dev/games/upload/', {'connection_id': 'nope', 'ends': {'end_a': a}}, format='json')
+        self.assertEqual(bad.status_code, 400)
+        same = self.client.post('/api/dev/games/upload/', {'connection_id': self.conn.id, 'ends': {'end_a': a, 'end_b': a}}, format='json')
+        self.assertEqual(same.status_code, 400)
+        resp = self.client.post('/api/dev/games/upload/', {'connection_id': self.conn.id, 'ends': {'end_a': a}}, format='json')
+        self.assertEqual(resp.status_code, 201, resp.content)
+        g = resp.json()
+        self.assertEqual((g['title'], g['recorded'], g['sync']), ('one', 1, {}))
+        self.assertIsNone(g['ends']['end_b']['camera'])
+        sug = self.client.get(f'/api/dev/games/{g["id"]}/sync/').json()['suggested']
+        self.assertIsNone(sug['offset_s'])
+        # The upload is used up: it cannot make a second game.
+        again = self.client.post('/api/dev/games/upload/', {'connection_id': self.conn.id, 'ends': {'end_a': a}}, format='json')
+        self.assertEqual(again.status_code, 404)
+
+    def test_live_recording_uses_frame_timestamps(self):
+        from src.capture.recorder import RecordingSession
+
+        session = RecordingSession('rects', 'live', self.data_dir, fps=10)
+        frame = np.zeros((90, 160, 3), dtype=np.uint8)
+        for cam, t0 in (('camA', 1_800_000_000.0), ('camB', 1_800_000_000.35)):
+            r = session.add_camera(cam)
+            for i in range(12):
+                r.write(frame, frame, t=t0 + i / 10)
+        session.finalize()
+        game = Game.objects.create(connection=self.conn, created_by=self.dev, scheduled_at=timezone.now(),
+                                   status='completed', camera_a_id='camA', camera_b_id='camB', recording_id='rects')
+        state = self.client.get(f'/api/dev/games/{game.id}/sync/').json()
+        self.assertEqual(state['suggested']['source'], 'frame_timestamps')
+        self.assertAlmostEqual(state['suggested']['offset_s'], 0.35, places=3)
+        self.assertEqual(state['ends']['end_a']['measured_fps'], 10.0)
+        self.assertFalse(state['uploaded'])

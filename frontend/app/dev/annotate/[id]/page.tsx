@@ -92,7 +92,8 @@ export default function AnnotatorPage() {
         probes.current = j.probes || [];
         strokes.current = [...(j.strokes?.items ?? [])];
         setStrokesDone(!!j.strokes?.done);
-        if (new URLSearchParams(window.location.search).get('mode') === 'strokes') setMode('strokes');
+        const m = new URLSearchParams(window.location.search).get('mode');
+        if (m === 'strokes' || m === 'calib') setMode(m);
         const first = j.frames.findIndex((f) => !labels.current[String(f)]?.done);
         setCur(first < 0 ? 0 : first);
         setJob(j);

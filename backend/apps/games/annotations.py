@@ -565,8 +565,13 @@ def apply_calibration(job, body, user):
             'so these points do not fit that camera.'
         )
     scaled = {k: [round(u * sx, 2), round(v * sy, 2)] for k, (u, v) in anchors.items()}
+    from .uploads import is_upload_camera, save_calibration as save_upload_calibration
+
     try:
-        saved = manager.save_calibration(camera_id, scaled, method='annotator')
+        if is_upload_camera(camera_id):
+            saved = save_upload_calibration(manager, camera_id, scaled)
+        else:
+            saved = manager.save_calibration(camera_id, scaled, method='annotator')
     except ValueError as exc:
         raise GameError(str(exc))
     if saved is None:

@@ -16,7 +16,7 @@ import json
 import zipfile
 from datetime import datetime, timezone as dt_timezone
 
-from . import annotations, datasets, services
+from . import annotations, datasets, services, uploads
 from .models import AnnotationJob, DatasetExport, Game
 from .services import END_LABEL, GameError
 
@@ -168,6 +168,7 @@ def export_checklist(export):
         for s in steps.values():
             s.pop('updated', None)
         row.update(clip_id=spec['clip_id'], label=spec['label'], available=True, game_id=game.id,
+                   uploaded=uploads.is_upload_game(game),
                    steps=steps, exported=exported, stale=sorted(set(stale)))
         clips.append(row)
 

@@ -15,7 +15,7 @@ from apps.users.permissions import IsAdminOrDeveloper
 
 from apps.field.views import get_field_manager
 
-from . import annotations, checklist, dataset_analysis, datasets, media, replay, services
+from . import annotations, checklist, dataset_analysis, datasets, media, replay, services, uploads
 from rest_framework.views import APIView
 
 from .models import AnnotationJob, DatasetAnalysis, DatasetExport, ExportShareLink, Game, StreamSettings
@@ -334,6 +334,33 @@ class DevGameViewSet(ReplayMixin, viewsets.ReadOnlyModelViewSet):
         except services.GameError as exc:
             return _error(exc)
         return Response(self.get_serializer(game).data)
+
+    @action(detail=False, methods=['get'])
+    def pairs(self, request):
+        """Active player pairs, to choose who an uploaded recording is of."""
+        return Response(uploads.connections_for_dev())
+
+    @action(detail=False, methods=['post'])
+    def upload(self, request):
+        """``{connection_id, title?, court_mode?, ends: {end_a?: upload_id, end_b?: upload_id}, start_at?}``:
+        finished chunked uploads become a completed game, ready to trim, analyse and export."""
+        try:
+            game = uploads.create_game(request.user, request.data)
+        except services.GameError as exc:
+            return _error(exc)
+        return Response(self.get_serializer(game).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['get', 'put'])
+    def sync(self, request, pk=None):
+        """GET: when each end was recorded and a suggested offset. PUT ``{offset_s}``: save the offset
+        (End B video start minus End A video start, in seconds)."""
+        game = self.get_object()
+        try:
+            if request.method == 'PUT':
+                return Response(uploads.save_sync(game, request.data, request.user))
+            return Response(uploads.sync_state(game))
+        except services.GameError as exc:
+            return _error(exc)
 
     @action(detail=True, methods=['get'], url_path=r'chart/(?P<end>end_a|end_b)')
     def chart(self, request, pk=None, end=None):

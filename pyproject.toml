@@ -19,6 +19,10 @@ dependencies = [
 yolo = [
     "ultralytics>=8.1.0",
 ]
+eval = [
+    "motmetrics>=1.4.0",
+    "lap>=0.5.12",
+]
 
 [dependency-groups]
 dev = [

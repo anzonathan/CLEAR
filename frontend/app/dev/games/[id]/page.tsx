@@ -6,6 +6,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import {
   analyzeDevGame,
+  createAnnotationJobs,
   devGameChartUrl,
   getDevGame,
   nextDevGame,
@@ -75,6 +76,45 @@ function Stat({ label, value, unit }: { label: string; value: React.ReactNode; u
         {unit && <small> {unit}</small>}
       </dd>
     </div>
+  );
+}
+
+/** Uploaded recordings have no live camera: calibrate on a still frame in the annotator. */
+function FrameCalibrationStrip({ game }: { game: DevGame }) {
+  const router = useRouter();
+  const [busy, setBusy] = useState<GameEnd | null>(null);
+  const open = async (e: GameEnd) => {
+    setBusy(e);
+    try {
+      const jobs = await createAnnotationJobs(
+        { clips: [{ game_id: game.id, end: e, segment_id: null }] },
+        { step: 30, max_frames: 20, prelabel: false },
+      );
+      toast.success('Preparing frames. Fit the court points, then Apply to camera.');
+      router.push(`/dev/annotate/${jobs[0].id}?mode=calib`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not prepare frames');
+      setBusy(null);
+    }
+  };
+  return (
+    <section className="panel calib-strip" aria-label="Calibration">
+      {ENDS.map((e) => {
+        const c = game.ends[e].camera;
+        if (!c) return null;
+        return (
+          <div key={e} className="calib-strip-end">
+            <div>
+              <b>{END_LABEL[e]}</b>
+              <span className="muted">{c.calibrated ? 'Calibrated on a frame' : 'Not calibrated: analysis uses default court geometry'}</span>
+            </div>
+            <button type="button" className={`btn ${c.calibrated ? 'btn-secondary' : 'btn-primary'}`} disabled={busy !== null} onClick={() => open(e)}>
+              {busy === e ? 'Preparing…' : c.calibrated ? 'Recalibrate on a frame' : 'Calibrate on a frame'}
+            </button>
+          </div>
+        );
+      })}
+    </section>
   );
 }
 
@@ -246,6 +286,7 @@ export default function DevGamePage() {
           </p>
         </div>
         <div className="dev-game-chips">
+          {game.uploaded && <span className="status-chip analysis-none">Uploaded</span>}
           {game.dev_mode && <span className="status-chip dev-mode-chip">Dev mode</span>}
           <span className={`status-chip status-${game.status}`}>{STATUS_LABEL[game.status]}</span>
         </div>
@@ -257,6 +298,7 @@ export default function DevGamePage() {
       )}
 
       {(game.status === 'live' || game.status === 'scheduled') && <CalibrationStrip game={game} onChange={setGame} />}
+      {game.status === 'completed' && game.uploaded && <FrameCalibrationStrip game={game} />}
 
       {game.status === 'live' && (
         <section className="panel rec-bar" aria-label="Recording">

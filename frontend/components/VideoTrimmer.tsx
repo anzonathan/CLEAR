@@ -6,8 +6,11 @@ import {
   analyzeDevGame,
   devGameExportUrl,
   devGameVideoUrl,
+  getGameSync,
   prepareDevGameVideo,
   saveDevGameSegments,
+  saveGameSync,
+  SyncState,
   AnalysisReport,
   DevGame,
   GameEnd,
@@ -115,6 +118,38 @@ function VideoPlaceholder({ prep, error, end }: { prep: VideoPrepare | null; err
   );
 }
 
+const START_SOURCE: Record<string, string> = {
+  frame_timestamps: 'server clock per frame',
+  quicktime_creationdate: 'file recording time',
+  mvhd: 'file header time',
+  manual: 'entered at upload',
+};
+
+/** When each end was recorded, and what the suggested offset rests on. */
+function SyncNote({ info, confirmed }: { info: SyncState | null; confirmed: boolean }) {
+  if (!info) return null;
+  const parts = ENDS.map((e) => {
+    const t = info.ends[e];
+    if (!t) return null;
+    const when = t.start_at ? new Date(t.start_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'unknown';
+    const extra = [
+      t.start_source ? START_SOURCE[t.start_source] ?? t.start_source : null,
+      t.measured_fps ? `${t.measured_fps} fps measured` : null,
+      t.gap_count ? `${t.gap_count} gap${t.gap_count === 1 ? '' : 's'}` : null,
+      t.drift_s ? `drift ${t.drift_s > 0 ? '+' : ''}${t.drift_s} s` : null,
+    ].filter(Boolean);
+    return `${END_LABEL[e]} started ${when}${extra.length ? ` (${extra.join(', ')})` : ''}`;
+  }).filter(Boolean);
+  return (
+    <p className="muted trimmer-sync-note">
+      {parts.join(' · ')}
+      {parts.length > 0 && '. '}
+      {info.suggested.detail}
+      {!confirmed && info.sync && 'offset_s' in info.sync ? ' Not confirmed yet: check it by eye and save.' : ''}
+    </p>
+  );
+}
+
 function readStored(key: string): string | null {
   try {
     return window.localStorage.getItem(key);
@@ -141,13 +176,40 @@ export default function VideoTrimmer({ game, onGameChange }: { game: DevGame; on
   const splitKey = `clear-split-${game.id}`;
   const offsetKey = `clear-split-offset-${game.id}`;
   const [split, setSplitState] = useState(false);
-  /** Seconds End B is ahead of End A at the same real moment (End B time = End A time + offset). */
+  /** Seconds End B is ahead of End A at the same real moment (End B time = End A time + offset).
+   *  The server stores the opposite sign: sync.offset_s = start of End B's video - start of End A's. */
   const [offset, setOffsetState] = useState(0);
+  const savedOffset = 'offset_s' in (game.sync ?? {}) ? -(game.sync as { offset_s: number }).offset_s : null;
   useEffect(() => {
     setSplitState(readStored(splitKey) === '1');
-    const o = Number(readStored(offsetKey));
+    // A saved, confirmed offset is shared by every developer; otherwise keep this browser's own nudging.
+    const stored = readStored(offsetKey);
+    const o = game.sync?.confirmed && savedOffset !== null ? savedOffset : stored !== null ? Number(stored) : savedOffset ?? 0;
     setOffsetState(Number.isFinite(o) ? o : 0);
+    // savedOffset is only the starting value; later saves come from this component.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [splitKey, offsetKey]);
+  const [syncInfo, setSyncInfo] = useState<SyncState | null>(null);
+  const [savingSync, setSavingSync] = useState(false);
+  useEffect(() => {
+    if (!split || !canSplit) return;
+    getGameSync(game.id)
+      .then(setSyncInfo)
+      .catch(() => setSyncInfo(null));
+  }, [split, canSplit, game.id]);
+  const saveOffset = async () => {
+    setSavingSync(true);
+    try {
+      const res = await saveGameSync(game.id, Math.round(-offset * 1000) / 1000);
+      setSyncInfo(res);
+      onGameChange({ ...game, sync: res.sync });
+      toast.success('Offset saved. Exports now carry it.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not save the offset');
+    } finally {
+      setSavingSync(false);
+    }
+  };
   const setSplit = (on: boolean) => {
     setSplitState(on);
     writeStored(splitKey, on ? '1' : '0');
@@ -594,7 +656,26 @@ export default function VideoTrimmer({ game, onGameChange }: { game: DevGame; on
             <button type="button" className="btn btn-ghost" onClick={() => setOffset(0)} disabled={offset === 0}>
               Reset
             </button>
+            {syncInfo?.suggested.offset_s != null && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setOffset(-(syncInfo.suggested.offset_s as number))}
+                title={syncInfo.suggested.detail}
+              >
+                Use suggested ({(-(syncInfo.suggested.offset_s as number)).toFixed(2)} s)
+              </button>
+            )}
+            <button
+              type="button"
+              className={`btn ${savedOffset === offset && game.sync?.confirmed ? 'btn-ghost' : 'btn-primary'}`}
+              onClick={saveOffset}
+              disabled={savingSync || (savedOffset === offset && !!game.sync?.confirmed)}
+            >
+              {savedOffset === offset && game.sync?.confirmed ? 'Saved' : 'Save offset'}
+            </button>
           </div>
+          <SyncNote info={syncInfo} confirmed={!!game.sync?.confirmed} />
         </div>
       )}
 

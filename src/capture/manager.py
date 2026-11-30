@@ -199,6 +199,7 @@ class FieldCameraRuntime:
             with self.lock:
                 frame = None if self.raw_frame is None else self.raw_frame.copy()
                 seq = self.raw_seq
+                ingest_t = self.last_ingest_ts  # arrival time: what the timestamp sidecar records
                 cal = self.calibrator
                 camera = dict(self.camera)
             if frame is None or seq == self.processed_seq:
@@ -221,7 +222,7 @@ class FieldCameraRuntime:
             annotated = self._render(frame, dets, camera, cal)
             if self.recorder is not None:
                 try:
-                    self.recorder.write(frame, annotated)
+                    self.recorder.write(frame, annotated, t=ingest_t or None)
                 except Exception:
                     pass
             ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])

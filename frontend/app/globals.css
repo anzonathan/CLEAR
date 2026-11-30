@@ -1854,6 +1854,7 @@ body { background: var(--paper); }
 .trimmer-sync .muted { font-size: 12px; max-width: 52ch; }
 .trimmer-sync-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .trimmer-sync-controls .btn { min-height: 34px; padding: 0 12px; font-variant-numeric: tabular-nums; }
+.trimmer-sync-note { flex-basis: 100%; margin: 0; max-width: none !important; }
 .trimmer-sync-value { min-width: 112px; text-align: center; font: 600 15px 'Oswald'; color: var(--primary); font-variant-numeric: tabular-nums; }
 @media (max-width: 760px) {
   .trimmer-panes.split { grid-template-columns: minmax(0, 1fr); }
@@ -2098,3 +2099,14 @@ body { background: var(--paper); }
 .rec-tabs { display: grid; gap: 10px; }
 .rec-tabs-bar { justify-self: start; }
 .rec-tabs [hidden] { display: none !important; }
+
+/* Upload recordings */
+.up-table select { min-width: 110px; }
+.up-table .ann-bar { min-width: 120px; }
+.up-groups { display: grid; gap: 12px; margin-bottom: 14px; }
+.up-group { border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; margin: 0; min-width: 0; }
+.up-group legend { padding: 0 6px; font-weight: 600; overflow-wrap: anywhere; }
+.up-group legend .muted { font-weight: 400; font-size: 13px; }
+.up-problems { margin: 0 0 12px; padding-left: 18px; }
+.up-done { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.up-done li { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
